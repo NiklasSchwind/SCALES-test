@@ -43,8 +43,43 @@ MODEL_PATH_IIASA = f'/projects/icigroup/CMIP6/cmip6-ng-inc-oceans/{MODEL}'
 MODEL_PATH_ASC = f'/gpfs/data/fs73093/kain/CMIP6/cmip6-ng-inc-oceans/{MODEL}'
 
 
-def load_data(model_path, train_scenarios, n=N, n_skip=n_skip):
-    """Identical to the other training scripts; returns (tas, pr, u) as [N, T, D]."""
+def forcing_prefixes(data_arrays, n, n_skip):
+    """
+    For the chunks `prep.prepare_all_train_data(data_arrays, n, n_skip)` cuts,
+    in the same order: the GSAT history before each chunk, back to the start
+    of its trajectory, left-padded with the trajectory's first GSAT value to a
+    common length P (a whole number of years, >= every trajectory's length),
+    plus each chunk's offset in months.
+
+    Same one-month lead as `prepare_train_data` (u at i+1 goes with y at i):
+    the chunk at offset i has u = g[i+1 : i+1+n], so its history is g[1 : i+1].
+
+    Returns (u_pre [Nc, P, 1], offsets [Nc], first u of each chunk [Nc]);
+    the last is only for checking alignment against the chunked arrays.
+    """
+    T_max = max(d.shape[1] for d in data_arrays)
+    P = int(np.ceil(T_max / 12.0)) * 12
+    pres, offs, firsts = [], [], []
+    for d in data_arrays:
+        g = d[0, 1:]                       # shifted GSAT, g[k] goes with y[k]
+        for i in np.arange(0, d.shape[1] - n - 1, n_skip):
+            h = np.full(P, g[0], dtype=np.float64)
+            if i > 0:
+                h[P - i:] = g[:i]
+            pres.append(h)
+            offs.append(int(i))
+            firsts.append(g[i])
+    return (np.stack(pres)[..., None], np.asarray(offs, dtype=np.int64),
+            np.asarray(firsts))
+
+
+def load_data(model_path, train_scenarios, n=N, n_skip=n_skip, with_history=False):
+    """
+    Identical to the other training scripts; returns (tas, pr, u) as [N, T, D].
+    With `with_history`, also (u_pre [N, P, 1], offsets [N]): each chunk's GSAT
+    history back to its trajectory start (see `forcing_prefixes`), shuffled
+    with the chunks.
+    """
     potential_files = prep.get_all_files_(model_path)
 
     train_files_tas = prep.filter_climate_files(
@@ -100,7 +135,16 @@ def load_data(model_path, train_scenarios, n=N, n_skip=n_skip):
     u = shuffled[0][0, :].T[..., None]
     y = np.transpose(shuffled[0], (2, 1, 0))[:, :, 1:]
     regions = int(y.shape[-1] / 2)
-    return y[:, :, :regions], y[:, :, -regions:], u
+    out = (y[:, :, :regions], y[:, :, -regions:], u)
+    if not with_history:
+        return out
+    u_pre, offsets, g_first = forcing_prefixes(train_data_np, n, n_skip)
+    if not np.allclose(g_first, train_data_input[0, 0, :]):
+        raise RuntimeError("forcing_prefixes is out of step with prepare_all_train_data")
+    # Same permutation as shuffle_train_data (it reseeds with 42).
+    np.random.seed(42)
+    perm = np.random.permutation(train_data_input.shape[2])
+    return out + (u_pre[perm], offsets[perm])
 
 
 if __name__ == "__main__":
@@ -145,6 +189,10 @@ if __name__ == "__main__":
     p.add_argument("--reservoir_tau", nargs=2, type=float, default=[2.0, 1000.0],
                    metavar=("LOW", "HIGH"),
                    help="Bounds of the reservoir e-folding times in YEARS (log-spaced init)")
+    p.add_argument("--no_forcing_history", action="store_false", dest="forcing_history",
+                   help="Start the forcing pathway in equilibrium at each training window's context start (old behaviour). Default: it reads each window's GSAT history back to the trajectory start, so the reservoirs see the committed response of the past forcing")
+    p.add_argument("--hist_trunc_frac", type=float, default=0.2,
+                   help="Fraction of training windows whose GSAT history is cut to a random number of years (uniform from 0 to all available), padded with the first kept value, so the model also works when users pass less history. Validation always uses the full history")
     p.add_argument("--z_forced", action="store_true",
                    help="Keep B u_t in the z transition (the old filter-bank z). Default off: with reservoirs, z is the unforced state. --trans_hidden adds an MLP(z, u) either way")
     p.add_argument("--cond_mem_u", action="store_false", dest="cond_baseline",
@@ -242,9 +290,14 @@ if __name__ == "__main__":
     if args.chunk_len < enc_ctx + args.horizon:
         p.error(f"--chunk_len {args.chunk_len} < encoder context + horizon "
                 f"({enc_ctx + args.horizon})")
-    tas, pr, u = load_data(MODEL_PATH, TRAIN_SCENARIOS, n=args.chunk_len,
-                           n_skip=args.chunk_skip)
-    print("tas", tas.shape, "pr", pr.shape, "GMT", u.shape)
+    if not 0.0 <= args.hist_trunc_frac <= 1.0:
+        p.error("--hist_trunc_frac must be in [0, 1]")
+    data = load_data(MODEL_PATH, TRAIN_SCENARIOS, n=args.chunk_len,
+                     n_skip=args.chunk_skip, with_history=args.forcing_history)
+    tas, pr, u = data[:3]
+    u_pre, offsets = data[3:] if args.forcing_history else (None, None)
+    print("tas", tas.shape, "pr", pr.shape, "GMT", u.shape,
+          "" if u_pre is None else f"GMT history {u_pre.shape}")
 
     run_dir = os.path.join("outputs_ssm_scales",
                            "annual_elbo_dit_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -258,6 +311,8 @@ if __name__ == "__main__":
     try:
         model, tas_scaler, pr_scaler, u_scaler = dit_training.run_train(
             tas, pr, u,
+            u_pre_np=u_pre, chunk_offsets=offsets,
+            hist_trunc_frac=args.hist_trunc_frac if args.forcing_history else 0.0,
             context_len=args.context_len, enc_context_len=args.enc_context_len,
             enc_context_min=args.enc_context_min,
             horizon=args.horizon,

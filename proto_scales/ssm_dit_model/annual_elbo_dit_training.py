@@ -37,10 +37,63 @@ def _load_scalers(run_dir):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Dataset with forcing history
+# ─────────────────────────────────────────────────────────────────────────────
+class ForcingHistoryWindowDataset(LongHorizonWindowDataset):
+    """
+    `LongHorizonWindowDataset` plus, per window, the GSAT history before its
+    context, for the forcing pathway (u-GRU + reservoirs) only.
+
+    `u_pre` [N, P, Du]: each chunk's GSAT before the chunk, back to its
+    trajectory start, left-padded with the trajectory's first value to P
+    months (a whole number of years). `offsets` [N]: the chunk's start in its
+    trajectory (months), i.e. how much of `u_pre` is real. For the window at
+    `st` the history is concat(u_pre, u)[st : st + P]: still P months, still
+    ending where the context starts, so the 12-month years line up with the
+    context's.
+
+    `trunc_frac`: probability that a training window's history is cut to L
+    whole years, L uniform in [0, real years available], the rest replaced by
+    the first kept value (L = 0: the context's first value, i.e. the old
+    "equilibrium at the window start"). Padding with a constant is the same
+    as starting the pathway there, so this trains for users who pass less
+    GSAT history than back to preindustrial. Each item then also returns its
+    history; the 7-tuple of the parent becomes an 8-tuple.
+    """
+
+    def __init__(self, tas, pr, u, u_pre, offsets, context_len, horizon, stride=7,
+                 data_start_month=0, trunc_frac=0.0, seed=0):
+        super().__init__(tas, pr, u, context_len, horizon, stride=stride,
+                         data_start_month=data_start_month)
+        u_pre = np.asarray(u_pre, dtype=np.float32)
+        if u_pre.shape[0] != self.N or u_pre.shape[1] % MONTHS_PER_YEAR:
+            raise ValueError("u_pre must be [N, P, Du] with P a whole number of years")
+        self.P = u_pre.shape[1]
+        self.u_full = np.concatenate([u_pre, self.u], axis=1)
+        self.offsets = np.asarray(offsets, dtype=np.int64)
+        self.trunc_frac = float(trunc_frac)
+        self.rng = np.random.default_rng(seed)
+
+    def __getitem__(self, idx):
+        item = super().__getitem__(idx)
+        s, st = self.index[idx]
+        hist = self.u_full[s][st:st + self.P].copy()
+        if self.trunc_frac > 0 and self.rng.random() < self.trunc_frac:
+            avail_y = min(self.P, int(self.offsets[s]) + st) // MONTHS_PER_YEAR
+            L = int(self.rng.integers(0, avail_y + 1)) * MONTHS_PER_YEAR
+            fill = hist[self.P - L] if L > 0 else self.u[s][st]
+            hist[:self.P - L] = fill
+        return item + (hist,)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Training
 # ─────────────────────────────────────────────────────────────────────────────
 def run_train(
     tas_np, pr_np, u_np,
+    u_pre_np=None,
+    chunk_offsets=None,
+    hist_trunc_frac=0.0,
     context_len=120,
     enc_context_len=None,
     enc_context_min=None,
@@ -150,6 +203,13 @@ def run_train(
     tas_n = tas_scaler.transform(tas_np)
     pr_n = pr_scaler.transform(pr_np)
     u_n = u_scaler.transform(u_np)
+    use_hist = u_pre_np is not None
+    if use_hist:
+        if chunk_offsets is None:
+            raise ValueError("u_pre_np needs chunk_offsets")
+        u_pre_n = u_scaler.transform(u_pre_np)
+    elif hist_trunc_frac > 0:
+        raise ValueError("hist_trunc_frac needs a forcing history (u_pre_np)")
 
     enc_context_len = context_len if enc_context_len is None else int(enc_context_len)
     enc_context_min = enc_context_len if enc_context_min is None else int(enc_context_min)
@@ -171,8 +231,16 @@ def run_train(
     # Windows carry the encoder's (longer) context; the DiT crops its own.
     ds_kw = dict(context_len=enc_context_len, horizon=horizon, stride=stride,
                  data_start_month=data_start_month)
-    train_ds = LongHorizonWindowDataset(tas_n[tr], pr_n[tr], u_n[tr], **ds_kw)
-    val_ds = LongHorizonWindowDataset(tas_n[va], pr_n[va], u_n[va], **ds_kw)
+    if use_hist:
+        # Validation always gets the full history: it measures the target use.
+        train_ds = ForcingHistoryWindowDataset(
+            tas_n[tr], pr_n[tr], u_n[tr], u_pre_n[tr], chunk_offsets[tr],
+            trunc_frac=hist_trunc_frac, seed=seed + local_rank, **ds_kw)
+        val_ds = ForcingHistoryWindowDataset(
+            tas_n[va], pr_n[va], u_n[va], u_pre_n[va], chunk_offsets[va], **ds_kw)
+    else:
+        train_ds = LongHorizonWindowDataset(tas_n[tr], pr_n[tr], u_n[tr], **ds_kw)
+        val_ds = LongHorizonWindowDataset(tas_n[va], pr_n[va], u_n[va], **ds_kw)
     train_dl = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True)
     val_dl = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
     if is_main:
@@ -181,6 +249,16 @@ def run_train(
               f"({(enc_context_len + horizon) / MONTHS_PER_YEAR:.0f} yr; encoder context "
               f"{enc_context_len // MONTHS_PER_YEAR} yr, DiT context "
               f"{context_len // MONTHS_PER_YEAR} yr)")
+        if use_hist:
+            print(f"[data] forcing pathway reads the GSAT history back to each "
+                  f"trajectory's start ({train_ds.P // MONTHS_PER_YEAR} yr slot, padded "
+                  f"with the first value); truncated to a random length for "
+                  f"{100 * hist_trunc_frac:.0f}% of training windows")
+            if reservoir_k == 0:
+                print("[warn] forcing history given but --reservoir_k 0: nothing reads it")
+        else:
+            print("[data] no forcing history: the forcing pathway starts in "
+                  "equilibrium at each window's context start")
         if enc_context_min < enc_context_len:
             print(f"[data] encoder read length drawn per step from "
                   f"{enc_context_min // MONTHS_PER_YEAR}-{enc_context_len // MONTHS_PER_YEAR} "
@@ -352,9 +430,10 @@ def run_train(
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
 
     def to_dev(batch):
-        tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm = batch
+        tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm = batch[:7]
+        u_h = batch[7].to(device) if len(batch) > 7 else None
         return (tas_c.to(device), pr_c.to(device), u_c.to(device),
-                tas_f.to(device), pr_f.to(device), u_f.to(device), sm)
+                tas_f.to(device), pr_f.to(device), u_f.to(device), sm, u_h)
 
     rng = np.random.default_rng(seed + local_rank)
     # Validate on the first and last block: the gap between them is the drift
@@ -376,7 +455,7 @@ def run_train(
         model.train()
         tr_losses = []
         for batch in train_dl:
-            tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm = to_dev(batch)
+            tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm, u_h = to_dev(batch)
             # Windows in a batch may start in different calendar months. The
             # month embedding is built from a scalar phase, so batch on a
             # single phase: take the first item's. Strides coprime with 12
@@ -390,11 +469,14 @@ def run_train(
                 # start_month is unchanged.
                 L = int(rng.integers(enc_context_min // MONTHS_PER_YEAR,
                                      enc_context_len // MONTHS_PER_YEAR + 1)) * MONTHS_PER_YEAR
+                if u_h is not None:
+                    # The forcing the encoder no longer reads stays history.
+                    u_h = torch.cat([u_h, u_c[:, :-L]], dim=1)
                 tas_c, pr_c, u_c = tas_c[:, -L:], pr_c[:, -L:], u_c[:, -L:]
 
             loss, parts = model(tas_c, pr_c, u_c, tas_f, pr_f, u_f,
                                 block_idx=blocks, start_month=start_month,
-                                return_parts=True)
+                                return_parts=True, u_pre=u_h)
 
             # A single non-finite loss is enough to destroy a run: the NaN
             # reaches every gradient, the optimiser writes NaN into the
@@ -443,13 +525,13 @@ def run_train(
         va_per_block = {f"flow_blk{b}": [] for b in val_blocks}
         with torch.no_grad():
             for batch in val_dl:
-                tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm = to_dev(batch)
+                tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm, u_h = to_dev(batch)
                 B = tas_c.shape[0]
                 t_strat = torch.linspace(0.0, 1.0, B, device=device)
                 v, p = raw_model.loss(
                     tas_c, pr_c, u_c, tas_f, pr_f, u_f,
                     block_idx=val_blocks, start_month=int(sm[0].item()),
-                    t=t_strat, return_parts=True)
+                    t=t_strat, return_parts=True, u_pre=u_h)
                 va_losses.append(v.item())
                 for k in va_per_block:
                     if k in p:

@@ -322,36 +322,60 @@ class ForcedAnnualELBO(nn.Module):
         return self._res_log_tau_lo + (self._res_log_tau_hi - self._res_log_tau_lo) \
             * torch.sigmoid(self.res_logit_tau)
 
-    def forcing_features(self, u_ann):
+    def forcing_features(self, u_ann, u_pre_ann=None):
         """
-        [B, Y, feat_dim] = [h_u, s] for annual u [B, Y, u_dim], run from the
-        start of `u_ann`. None without reservoirs. Year t's features include
-        year t's forcing. Slice the result to match whatever z covers.
+        [B, Y, feat_dim] = [h_u, s] for annual u [B, Y, u_dim]. None without
+        reservoirs. Year t's features include year t's forcing. Slice the
+        result to match whatever z covers.
+
+        `u_pre_ann` [B, P, u_dim]: annual forcing *before* `u_ann` (e.g. the
+        GSAT history back to the trajectory start). The pathway runs over
+        [u_pre_ann, u_ann] and only the last Y years are returned, so the
+        reservoirs carry the committed response of that history. Without it
+        the pathway starts at the first year of `u_ann`.
 
         Start state: equilibrium with the first year's forcing, for both
         parts. The u-GRU is spun up on that value held for `n_spin` (200) years
         and continues from there; the reservoirs start at the target of the
-        spun-up state. Constant forcing therefore gives constant features.
+        spun-up state. Constant forcing therefore gives constant features, and
+        a prefix padded with its first value is the same as a shorter one.
         Starting the GRU from 0 instead would put its warm-up transient into
         the targets, and the slowest reservoirs would carry it for centuries.
-        Same assumption as the original SSM (equilibrium at the window
-        start), applied consistently in training and at inference.
         """
         if self.reservoir_k == 0:
             return None
+        Y_out = u_ann.shape[1]
+        if u_pre_ann is not None and u_pre_ann.shape[1] > 0:
+            u_ann = torch.cat([u_pre_ann, u_ann], dim=1)
         B, Y, _ = u_ann.shape
         R, K = self.y_dim, self.reservoir_k
         _, h_eq = self.u_gru(u_ann[:, :1].expand(-1, self.n_spin, -1))
         h, _ = self.u_gru(u_ann, h_eq)                              # [B, Y, H]
-        target = self.res_target(h).view(B, Y, R, K)
-        alpha = 1.0 - torch.exp(-torch.exp(-self._res_log_tau()))   # [R, K]
-        s = self.res_target(h_eq[0]).view(B, R, K)
-        out = []
-        for t in range(Y):
-            s = s + alpha * (target[:, t] - s)
-            out.append(s)
-        s_all = torch.stack(out, dim=1).reshape(B, Y, R * K)
-        return torch.cat([h, s_all], dim=-1)
+        target = self.res_target(h)                                 # [B, Y, R*K]
+        s0 = self.res_target(h_eq[0])                               # [B, R*K]
+        s_all = self._reservoir_scan(target, s0)
+        return torch.cat([h, s_all], dim=-1)[:, Y - Y_out:]
+
+    def _reservoir_scan(self, target, s0):
+        """
+        s_t = s_{t-1} + alpha (target_t - s_{t-1}), s_{-1} = s0, for all t at
+        once: s_t = d^(t+1) s0 + sum_{j<=t} alpha d^(t-j) target_j with
+        d = 1 - alpha = exp(-1/tau). The sum is a causal convolution, done by
+        FFT (O(Y log Y) instead of a Python loop over Y years, which matters
+        once the forcing history spans centuries). d^l = exp(-l / tau) is
+        evaluated directly, so it is stable for any length.
+        """
+        B, Y, M = target.shape
+        inv_tau = torch.exp(-self._res_log_tau()).reshape(1, M)     # [1, M] (1/yr)
+        lags = torch.arange(Y, device=target.device, dtype=target.dtype).unsqueeze(1)
+        decay = torch.exp(-lags * inv_tau)                          # [Y, M] = d^l
+        alpha = 1.0 - torch.exp(-inv_tau)                           # [1, M]
+        kern = alpha * decay                                        # [Y, M]
+        n = 2 * Y
+        conv = torch.fft.irfft(torch.fft.rfft(target, n=n, dim=1)
+                               * torch.fft.rfft(kern, n=n, dim=0).unsqueeze(0),
+                               n=n, dim=1)[:, :Y]
+        return conv + (decay * (1.0 - alpha)).unsqueeze(0) * s0.unsqueeze(1)
 
     def _emit_in(self, z, f):
         if self.reservoir_k == 0:
@@ -475,7 +499,7 @@ class ForcedAnnualELBO(nn.Module):
     # -----------------------
     # objectives
     # -----------------------
-    def elbo(self, ye, ue, tas_ann, u_ann, kl_free_bits=0.0, return_z=False):
+    def elbo(self, ye, ue, tas_ann, u_ann, kl_free_bits=0.0, return_z=False, f=None):
         """
         Returns (nll, kl, kl_per_dim). nll and kl are summed over regions /
         z-dims and years, averaged over the batch, and both divided by
@@ -484,7 +508,9 @@ class ForcedAnnualELBO(nn.Module):
         `kl_free_bits` clamps each step's total KL from below, as in the
         original monthly SSM (default 0). With `return_z`, the posterior
         sample z_s [B, T, z] and the forcing features (or None) are appended
-        (for the pr head, no second encode).
+        (for the pr head, no second encode). `f`: forcing features aligned
+        with the years of `u_ann`, if already computed (e.g. over a longer
+        forcing history); otherwise run from the first year of `u_ann`.
         """
         mu_q, logvar_q = self._encode_dist(ye, ue)
         B, T, _ = mu_q.shape
@@ -492,7 +518,8 @@ class ForcedAnnualELBO(nn.Module):
         inv_var = torch.exp(-log_obs_var)
 
         z_s = self.sample(mu_q, logvar_q)                         # [B, T, z]
-        f = self.forcing_features(u_ann)
+        if f is None:
+            f = self.forcing_features(u_ann)
         resid = tas_ann - self.emit_mean(z_s, u_ann, f)
         nll = 0.5 * (resid ** 2 * inv_var + log_obs_var
                      + math.log(2.0 * math.pi)).sum(dim=(1, 2))   # [B]
@@ -513,7 +540,7 @@ class ForcedAnnualELBO(nn.Module):
         return out + (z_s, f) if return_z else out
 
     def rollout_loss(self, ye_ctx, ue_ctx, tas_fut_ann, u_fut_ann, return_z=False,
-                     obs_var_scaled=False, u_ctx_ann=None):
+                     obs_var_scaled=False, u_ctx_ann=None, f_fut=None):
         """
         Error of the emission mean along the mean rollout from z_last.
 
@@ -527,12 +554,13 @@ class ForcedAnnualELBO(nn.Module):
 
         With reservoirs, `u_ctx_ann` (annual forcing over the context) is
         needed: the forcing state is run over context + future, as at
-        inference. `return_z` appends (z_traj, features over the future).
+        inference; or pass `f_fut`, the features over the future computed
+        from a longer forcing history. `return_z` appends (z_traj, features
+        over the future).
         """
         _, z_last = self.posterior(ye_ctx, ue_ctx)
         z_traj = self.roll_forward(z_last, u_fut_ann)
-        f_fut = None
-        if self.reservoir_k > 0:
+        if self.reservoir_k > 0 and f_fut is None:
             if u_ctx_ann is None:
                 raise ValueError("rollout_loss with reservoirs needs u_ctx_ann")
             f_fut = self.forcing_features(
@@ -724,34 +752,52 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     # ------------------------------------------------------------------
     # forced state: z, forcing features, emission (the baseline)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _pre_annual(u_pre):
+        """Monthly forcing prefix -> annual, keeping the last whole years only."""
+        if u_pre is None or u_pre.shape[1] < MONTHS_PER_YEAR:
+            return None
+        n = u_pre.shape[1] - u_pre.shape[1] % MONTHS_PER_YEAR
+        return to_annual(u_pre[:, u_pre.shape[1] - n:])
+
     @torch.no_grad()
-    def _emission_monthly(self, z_all, u_all):
+    def _emission_monthly(self, z_all, u_all, u_pre=None):
         """
         The SSM's mean (tas[, pr]) [B, T, base_dim], monthly (annual values
         repeated), along z_all [B, T, z] (monthly, as `latents` returns it).
         The forcing pathway runs over u_all from its first month, so z_all /
         u_all must start where the history starts. Years are 12-month chunks
-        from that start, the chunks z is built on.
+        from that start, the chunks z is built on. `u_pre`: monthly forcing
+        before u_all (whole years, ending where u_all starts); the forcing
+        pathway then starts there instead.
         """
         B, T, _ = z_all.shape
         u_ann = to_annual(u_all)
         z_ann = z_all[:, ::MONTHS_PER_YEAR][:, :u_ann.shape[1]]
         ssm = self.ssm_encoder.ssm
-        base = ssm.emit_mean_field(z_ann, u_ann, ssm.forcing_features(u_ann))
+        f = ssm.forcing_features(u_ann, self._pre_annual(u_pre))
+        base = ssm.emit_mean_field(z_ann, u_ann, f)
         return broadcast_to_monthly(base, T)
 
-    def _prepare(self, tas_hist, pr_hist, u_hist, u_fut, n_enc):
+    def _prepare(self, tas_hist, pr_hist, u_hist, u_fut, n_enc, u_pre=None):
         """
         Encode the last `n_enc` months of history, roll z over u_fut, run the
-        forcing pathway over the same span and evaluate the baseline; return
+        forcing pathway over all the forcing history there is (`u_pre`, then
+        all of `u_hist`, then u_fut) and evaluate the baseline; return
         (z, baseline, u) cropped to the DiT frame (last `context_len` months
         of history + future), each [B, context_len + n_fut, .].
         """
         n_ctx = self.context_len
+        n_hist = u_hist.shape[1]
         th, ph, uh = tas_hist[:, -n_enc:], pr_hist[:, -n_enc:], u_hist[:, -n_enc:]
+        if n_enc < n_hist:
+            # Forcing history the encoder does not read still feeds the
+            # forcing pathway (whole years, ending where the read starts).
+            extra = u_hist[:, :n_hist - n_enc]
+            u_pre = extra if u_pre is None else torch.cat([u_pre, extra], dim=1)
         z_full = self.latents(th, ph, uh, u_fut)
         u_full = torch.cat([uh, u_fut], dim=1)
-        base_full = self._emission_monthly(z_full.detach(), u_full)
+        base_full = self._emission_monthly(z_full.detach(), u_full, u_pre)
         c = n_enc - n_ctx
         return z_full[:, c:], base_full[:, c:], u_full[:, c:]
 
@@ -781,18 +827,23 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     # training
     # ------------------------------------------------------------------
     def loss(self, tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut,
-             block_idx=(0,), start_month=0, t=None, return_parts=False):
+             block_idx=(0,), start_month=0, t=None, return_parts=False, u_pre=None):
         """
         `AnnualSSMOutpaintingDiT.loss`, on the residual field if
         `dit_residual`; the latent-process objective alone if `ssm_only`.
+        `u_pre` [B, P, u_dim]: monthly forcing before the context (P whole
+        years, e.g. back to the trajectory start, padded with its first
+        value); used by the forcing pathway only.
         """
         if self.ssm_only:
-            aux, parts = self.ssm_aux_loss(tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut)
+            aux, parts = self.ssm_aux_loss(tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut,
+                                           u_pre=u_pre)
             parts["ssm_aux_weighted"] = aux.detach()
             return (aux, parts) if return_parts else aux
         n_fut = u_fut.shape[1]
         off = self._dit_offset(tas_ctx.shape[1])
-        z_all, base, u_all = self._prepare(tas_ctx, pr_ctx, u_ctx, u_fut, tas_ctx.shape[1])
+        z_all, base, u_all = self._prepare(tas_ctx, pr_ctx, u_ctx, u_fut, tas_ctx.shape[1],
+                                           u_pre=u_pre)
         field_all = torch.cat([torch.cat([tas_ctx, tas_fut], dim=1),
                                torch.cat([pr_ctx, pr_fut], dim=1)], dim=-1)[:, off:]
         start_month = int(start_month) + off
@@ -832,13 +883,13 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
         total = flow_loss
         if self.use_ssm_aux:
             aux, aux_parts = self.ssm_aux_loss(
-                tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut)
+                tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut, u_pre=u_pre)
             total = total + aux
             parts.update(aux_parts)
             parts["ssm_aux_weighted"] = aux.detach()
         return (total, parts) if return_parts else total
 
-    def ssm_aux_loss(self, tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut):
+    def ssm_aux_loss(self, tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut, u_pre=None):
         ssm = self.ssm_encoder.ssm
         frozen = self.ssm_encoder.frozen
         ye_ctx, ue_ctx = ssm.encoder_inputs(torch.cat([tas_ctx, pr_ctx], dim=-1), u_ctx)
@@ -848,6 +899,11 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
         tas_fut_ann = to_annual(tas_fut)
         ye_all = torch.cat([ye_ctx, ye_fut], dim=1)
         ue_all = torch.cat([ue_ctx, ue_fut], dim=1)
+        # Forcing features once, over [u_pre, context, future]; the ELBO,
+        # rollout and pr head all read slices of it.
+        n_cy = u_ctx_ann.shape[1]
+        f_all = ssm.forcing_features(u_all_ann, self._pre_annual(u_pre))
+        f_fut_all = None if f_all is None else f_all[:, n_cy:]
 
         parts = {}
         total = torch.zeros((), device=tas_ctx.device)
@@ -856,7 +912,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
             nll, kl, kl_dim, z_post, f_post = ssm.elbo(
                 ye_all, ue_all,
                 torch.cat([to_annual(tas_ctx), tas_fut_ann], dim=1), u_all_ann,
-                kl_free_bits=self.kl_free_bits, return_z=True)
+                kl_free_bits=self.kl_free_bits, return_z=True, f=f_all)
             beta = self.kl_weight * self.kl_beta_scale
             total = total + self.nll_weight * nll + beta * kl
             parts["ssm_nll"] = nll.detach()
@@ -865,7 +921,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
         if self.rollout_weight > 0 and not frozen:
             roll, z_roll, f_roll = ssm.rollout_loss(
                 ye_ctx, ue_ctx, tas_fut_ann, u_fut_ann, return_z=True,
-                obs_var_scaled=self.rollout_obs_var, u_ctx_ann=u_ctx_ann)
+                obs_var_scaled=self.rollout_obs_var, u_ctx_ann=u_ctx_ann, f_fut=f_fut_all)
             total = total + self.rollout_weight * roll
             parts["ssm_rollout"] = roll.detach()
             if self.rollout_obs_var:
@@ -879,11 +935,10 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
             with torch.set_grad_enabled(not self.pr_detach_z):
                 if z_post is None:
                     z_post = ssm.posterior(ye_all, ue_all)[0]
-                    f_post = ssm.forcing_features(u_all_ann)
+                    f_post = f_all
                 if z_roll is None:
                     z_roll = ssm.roll_forward(ssm.posterior(ye_ctx, ue_ctx)[1], u_fut_ann)
-                    f_all = ssm.forcing_features(u_all_ann)
-                    f_roll = None if f_all is None else f_all[:, u_ctx_ann.shape[1]:]
+                    f_roll = f_fut_all
             pr_nll, pr_roll = ssm.pr_loss(
                 z_post, u_all_ann, to_annual(torch.cat([pr_ctx, pr_fut], dim=1)),
                 z_roll, u_fut_ann, to_annual(pr_fut), detach_z=self.pr_detach_z,
@@ -897,15 +952,16 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     # inference
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def ssm_mean(self, tas_hist, pr_hist, u_hist, u_fut, enc_months="all"):
+    def ssm_mean(self, tas_hist, pr_hist, u_hist, u_fut, enc_months="all", u_pre=None):
         """
         The latent process's own forecast: annual (tas, pr) means over u_fut,
-        each [B, Y_fut, y_dim] (pr None without the pr head). History and
-        `enc_months` as in `sample_blocks`. Deterministic (mean rollout).
+        each [B, Y_fut, y_dim] (pr None without the pr head). History,
+        `enc_months` and `u_pre` as in `sample_blocks`. Deterministic (mean
+        rollout).
         """
         self._dit_offset(tas_hist.shape[1])
         n_enc = self._enc_len(tas_hist.shape[1], enc_months)
-        _, base, _ = self._prepare(tas_hist, pr_hist, u_hist, u_fut, n_enc)
+        _, base, _ = self._prepare(tas_hist, pr_hist, u_hist, u_fut, n_enc, u_pre=u_pre)
         fut = to_annual(base[:, self.context_len:])
         return fut[..., :self.y_dim], (fut[..., self.y_dim:] if self.base_dim > self.y_dim else None)
 
@@ -913,7 +969,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     def sample_blocks(self, tas_ctx, pr_ctx, u_ctx, u_fut, start_month=0,
                       n_steps=None, generator=None,
                       tas_fut_true=None, pr_fut_true=None, return_baseline=False,
-                      enc_months="all"):
+                      enc_months="all", u_pre=None):
         """
         `AnnualSSMOutpaintingDiT.sample_blocks`, plus:
           - residual mode: the DiT works on field - baseline, and the
@@ -925,6 +981,13 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
                         the GRUs read whatever history they are given)
               None   -> the last `enc_context_len` months (the training length)
               int    -> that many months (whole years, capped at the history)
+            The forcing pathway (u-GRU + reservoirs) always runs over all the
+            forcing given, including history the encoder does not read;
+          - `u_pre` [B, P, u_dim]: optional monthly GSAT (normalised) *before*
+            u_ctx, without tas/pr, e.g. back to 1850 when the field history
+            is shorter. Whole years, ending where u_ctx starts. Only the
+            forcing pathway reads it. The reservoirs were trained on forcing
+            from the trajectory start, so give it whenever you have it;
           - `tas_fut_true`/`pr_fut_true`: teacher forcing, every block's
             context is the true field instead of the generated one
             (diagnostic only);
@@ -936,7 +999,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
         n_ctx = self.context_len
         off = self._dit_offset(tas_ctx.shape[1])
         n_enc = self._enc_len(tas_ctx.shape[1], enc_months)
-        z_all, base, u_all = self._prepare(tas_ctx, pr_ctx, u_ctx, u_fut, n_enc)
+        z_all, base, u_all = self._prepare(tas_ctx, pr_ctx, u_ctx, u_fut, n_enc, u_pre=u_pre)
         zc = self._cond_z(z_all, base)
         resid = base if self.dit_residual else torch.zeros_like(
             base[..., :1]).expand(-1, -1, self.in_channels)
