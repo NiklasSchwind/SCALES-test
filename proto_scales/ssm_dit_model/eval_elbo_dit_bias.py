@@ -30,9 +30,11 @@ Curves (`bias_<var>_<traj>_<S>_<target>.png`, top: levels, bottom: minus ESM)
                    only with a pr head). In residual mode this IS the DiT's
                    baseline. Deterministic.
     SSM emit(full) same, z_last read from the whole history since the
-                   trajectory start instead of the last `enc_context_len`
-                   months (what `sample_blocks` reads; = `context_len` for
-                   runs without --enc_context_len).
+                   trajectory start (enc_months="all") instead of the last
+                   `enc_context_len` months (the default and training read).
+                   The forcing pathway gets the same full GSAT in both, so
+                   the difference is purely the encoder read length: a test
+                   of how the encoder copes with reads longer than trained.
     DiT free       the forecast: each block's context is the DiT's own
                    previous output. Mean over --n_samples.
     DiT free(full) as DiT free, z from the full-history read.
@@ -46,8 +48,8 @@ Reading it
                                          from z (mapping z,u -> field is off)
     DiT tf ok, DiT free biased        -> exposure bias: the DiT drifts on its
                                          own generated context
-    (full) curves clearly better      -> 10 yr of context is too little to read
-                                         the slow z dims; z_last is the problem
+    (full) curves clearly worse       -> encoder does not generalise to reads
+                                         longer than enc_context_len (expected)
 In residual mode DiT free - SSM emit is the mean of the generated residual,
 which should stay near 0 at every lead.
 
@@ -243,10 +245,11 @@ def main():
             curves = {v: {} for v in VARS}                                     # name -> [Y, R]
             for vk, h0 in variants.items():
                 sfx = "" if vk == "ctx" else "(full)"
+                enc_m = None if vk == "ctx" else "all"
                 tas_h, pr_h, u_h = rep(tas[h0:m1]), rep(pr[h0:m1]), rep(u[h0:m1])
                 u_pre = rep(u[:h0]) if h0 > 0 and not args.forcing_from_ctx else None
                 tas_m, pr_m = model.ssm_mean(
-                    tas_h[:1], pr_h[:1], u_h[:1], u_fut[:1], enc_months="all",
+                    tas_h[:1], pr_h[:1], u_h[:1], u_fut[:1], enc_months=enc_m,
                     u_pre=None if u_pre is None else u_pre[:1])
                 curves["tas"][f"SSM emit{sfx}"] = to_phys(tas_m[0].cpu().numpy(), tas_sc)
                 if pr_m is not None:
@@ -261,7 +264,7 @@ def main():
                           f"{model.n_blocks(u_fut.shape[1])} blocks")
                     tas_g, pr_g = model.sample_blocks(
                         tas_h, pr_h, u_h, u_fut, start_month=0,
-                        n_steps=args.n_steps, generator=gen, enc_months="all",
+                        n_steps=args.n_steps, generator=gen, enc_months=enc_m,
                         u_pre=u_pre,
                         tas_fut_true=tas_fut if tf else None,
                         pr_fut_true=pr_fut if tf else None)

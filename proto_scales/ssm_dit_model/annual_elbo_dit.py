@@ -645,7 +645,11 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     `context_len`. z_last, and with it every rollout, then starts from a
     read long enough to place the slow (ocean) dims; 10 yr from h0 = 0 is
     not. `loss` crops z, field and u to the DiT frame after encoding;
-    `sample_blocks` encodes all the history it is given (`enc_months`).
+    `sample_blocks` / `ssm_mean` encode the last `enc_context_len` months by
+    default (`enc_months=None`): the encoder GRU was trained on reads of
+    exactly that length from h0 = 0, and longer reads drift out of
+    distribution (z_last degrades the longer the read). Any older forcing
+    still feeds the forcing pathway.
 
     SSM-only training (`ssm_only=True`)
     -----------------------------------
@@ -952,7 +956,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     # inference
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def ssm_mean(self, tas_hist, pr_hist, u_hist, u_fut, enc_months="all", u_pre=None):
+    def ssm_mean(self, tas_hist, pr_hist, u_hist, u_fut, enc_months=None, u_pre=None):
         """
         The latent process's own forecast: annual (tas, pr) means over u_fut,
         each [B, Y_fut, y_dim] (pr None without the pr head). History,
@@ -969,17 +973,18 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
     def sample_blocks(self, tas_ctx, pr_ctx, u_ctx, u_fut, start_month=0,
                       n_steps=None, generator=None,
                       tas_fut_true=None, pr_fut_true=None, return_baseline=False,
-                      enc_months="all", u_pre=None):
+                      enc_months=None, u_pre=None):
         """
         `AnnualSSMOutpaintingDiT.sample_blocks`, plus:
           - residual mode: the DiT works on field - baseline, and the
             baseline is added back to the output;
           - the history may be longer than `context_len` (whole years beyond
             it). The DiT reads the last `context_len` months; the latent
-            process (encoder and forcing pathway) the last `enc_months`:
-              "all"  -> everything passed (default; like the original SSM,
-                        the GRUs read whatever history they are given)
-              None   -> the last `enc_context_len` months (the training length)
+            encoder the last `enc_months`:
+              None   -> the last `enc_context_len` months (default; the
+                        training read length)
+              "all"  -> everything passed (longer than trained: out of
+                        distribution for the encoder GRU, diagnostic only)
               int    -> that many months (whole years, capped at the history)
             The forcing pathway (u-GRU + reservoirs) always runs over all the
             forcing given, including history the encoder does not read;
