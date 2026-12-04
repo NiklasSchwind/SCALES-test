@@ -29,6 +29,16 @@ scenarios, each member driven by its own GSAT:
                 nonlinear emission over the reservoirs could do).
     If quadratic beats prefilter, the SSM needs its nonlinearity after the
     reservoirs (emission_hidden > 0 over [h_u, s]), not only before.
+    path        prefilter + filters of the running maximum of GSAT and of the
+                overshoot depth (max - g): path memory / hysteresis, which no
+                smoothing of GSAT produces. Input features like these could
+                feed the SSM's reservoirs.
+    path+clock  path + elapsed time (and its square), the cumulative GSAT
+                integral and the running mean since the trajectory start, as
+                in the old GSAT-trajectory DiT. All depend on where the
+                trajectory starts; elapsed time is the calendar year for
+                SSPs. If only this one gets the late SOO rise, the rise is
+                learned from the calendar, not from GSAT.
 Ridge in standardised features; each training scenario gets the same total
 weight whatever its number of members and years. The ridge strength is picked
 per model by leave-one-scenario-out CV over the training scenarios, which is
@@ -71,11 +81,13 @@ from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_traje
 from proto_scales.train_annual_elbo_dit import TRAIN_SCENARIOS
 
 MONTHS = 12
-KINDS = ("pattern", "linear", "prefilter", "quadratic")
+KINDS = ("pattern", "linear", "prefilter", "quadratic", "path", "path+clock")
 STYLE = {"pattern": dict(color="grey", lw=1.2),
          "linear": dict(color="tab:blue", lw=1.5),
          "prefilter": dict(color="tab:orange", lw=1.5, ls="-."),
-         "quadratic": dict(color="tab:purple", lw=1.5, ls="--")}
+         "quadratic": dict(color="tab:purple", lw=1.5, ls="--"),
+         "path": dict(color="tab:brown", lw=1.5),
+         "path+clock": dict(color="black", lw=1.2, ls=":")}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -98,8 +110,17 @@ def features(g, taus, kind):
         return B[:, :1]
     if kind == "linear":
         return B
+    pre = np.concatenate([B, filter_bank(g ** 2, taus)], axis=1)
     if kind == "prefilter":
-        return np.concatenate([B, filter_bank(g ** 2, taus)], axis=1)
+        return pre
+    if kind in ("path", "path+clock"):
+        gmax = np.maximum.accumulate(g)
+        F = [pre, filter_bank(gmax, taus), filter_bank(gmax - g, taus)]
+        if kind == "path+clock":
+            t = np.arange(len(g), dtype=float)
+            cum = np.cumsum(g)
+            F.append(np.stack([t, t ** 2, cum, cum / (t + 1.0)], axis=1))
+        return np.concatenate(F, axis=1)
     return np.concatenate([B, B ** 2, B[:, :1] * B[:, 1:]], axis=1)
 
 
@@ -370,7 +391,7 @@ def main():
     # step responses: GSAT held at 0 for 50 yr, then a step of size A
     Y0, Y1 = 50, 500
     yrs = np.arange(Y1) - Y0
-    for row, ks in enumerate((("linear", "prefilter"), ("quadratic",))):
+    for row, ks in enumerate((("linear", "prefilter"), ("quadratic", "path"))):
         ax = axs[row, -1]
         for k in ks:
             beta, b = fits[k]
