@@ -20,8 +20,15 @@ scenarios, each member driven by its own GSAT:
                 yr, log-spaced), started in equilibrium with the first year,
                 like the model's reservoirs: a linear response with any
                 sum-of-exponentials kernel.
-    quadratic   linear + squares of [g, m_k] + g * m_k: a response whose
-                size and timing may depend on the warming level.
+    prefilter   linear + the same filters of g^2: nonlinear in GSAT FIRST,
+                then filtered linearly. This is the SSM's structure (reservoir
+                targets from a GRU over GSAT, then linear relaxation, read
+                by a linear emission).
+    quadratic   linear + squares of [g, m_k] + g * m_k: the slow filtered
+                states combined nonlinearly AFTER filtering (what a
+                nonlinear emission over the reservoirs could do).
+    If quadratic beats prefilter, the SSM needs its nonlinearity after the
+    reservoirs (emission_hidden > 0 over [h_u, s]), not only before.
 Ridge in standardised features; each training scenario gets the same total
 weight whatever its number of members and years. The ridge strength is picked
 per model by leave-one-scenario-out CV over the training scenarios, which is
@@ -64,9 +71,10 @@ from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_traje
 from proto_scales.train_annual_elbo_dit import TRAIN_SCENARIOS
 
 MONTHS = 12
-KINDS = ("pattern", "linear", "quadratic")
+KINDS = ("pattern", "linear", "prefilter", "quadratic")
 STYLE = {"pattern": dict(color="grey", lw=1.2),
          "linear": dict(color="tab:blue", lw=1.5),
+         "prefilter": dict(color="tab:orange", lw=1.5, ls="-."),
          "quadratic": dict(color="tab:purple", lw=1.5, ls="--")}
 
 
@@ -90,6 +98,8 @@ def features(g, taus, kind):
         return B[:, :1]
     if kind == "linear":
         return B
+    if kind == "prefilter":
+        return np.concatenate([B, filter_bank(g ** 2, taus)], axis=1)
     return np.concatenate([B, B ** 2, B[:, :1] * B[:, 1:]], axis=1)
 
 
@@ -360,15 +370,18 @@ def main():
     # step responses: GSAT held at 0 for 50 yr, then a step of size A
     Y0, Y1 = 50, 500
     yrs = np.arange(Y1) - Y0
-    for row, k in enumerate(("linear", "quadratic")):
+    for row, ks in enumerate((("linear", "prefilter"), ("quadratic",))):
         ax = axs[row, -1]
-        beta, b = fits[k]
-        base = features(np.zeros(Y1), taus, k) @ beta[:, ri] + b[ri]
-        for A, ls in ((1.0, "-"), (2.0, "--"), (4.0, ":")):
-            g = np.where(np.arange(Y1) >= Y0, A, 0.0)
-            ax.plot(yrs, (features(g, taus, k) @ beta[:, ri] + b[ri] - base) / A,
-                    ls=ls, color=STYLE[k]["color"], label=f"{A:g} K step / {A:g}")
-        ax.set_title(f"{k}: {args.region} response to a GSAT step, per K", fontsize=10)
+        for k in ks:
+            beta, b = fits[k]
+            base = features(np.zeros(Y1), taus, k) @ beta[:, ri] + b[ri]
+            steps = ((1.0, "-"),) if k == "linear" else ((1.0, "-"), (2.0, "--"), (4.0, ":"))
+            for A, ls in steps:
+                g = np.where(np.arange(Y1) >= Y0, A, 0.0)
+                ax.plot(yrs, (features(g, taus, k) @ beta[:, ri] + b[ri] - base) / A,
+                        ls=ls, color=STYLE[k]["color"], label=f"{k}: {A:g} K step / {A:g}")
+        ax.set_title(f"{' / '.join(ks)}: {args.region} response to a GSAT step, per K",
+                     fontsize=10)
         ax.set_xlabel("years after step")
         ax.legend(fontsize=8)
         ax.grid(alpha=0.3)
