@@ -111,7 +111,7 @@ from proto_scales.ssm_dit_model.annual_ssm import (
     diag_gaussian_kl_per_dim,
     to_annual,
 )
-from proto_scales.ssm_dit_model.conditioning import ConditioningBuilder
+from proto_scales.ssm_dit_model.conditioning import ConditioningBuilder, as_phase
 from proto_scales.ssm_dit_model.dit import DiT1D
 
 # `TimestepEmbedder` (in `dit.py`) is a sinusoidal embedding tuned for
@@ -673,7 +673,7 @@ class AnnualSSMOutpaintingDiT(nn.Module):
                 u_win=u_all[:, win],
                 field_win=field_all[:, win],
                 n_block=nb,
-                start_month=(int(start_month) + w0) % MONTHS_PER_YEAR,
+                start_month=(as_phase(start_month, u_all.device) + w0) % MONTHS_PER_YEAR,
                 t=t,
             )
             flow_terms.append(d)
@@ -769,7 +769,7 @@ class AnnualSSMOutpaintingDiT(nn.Module):
                 u_win=u_all[:, win],
                 field_ctx=field_ctx,
                 n_block=nb,
-                start_month=(int(start_month) + w0) % MONTHS_PER_YEAR,
+                start_month=(as_phase(start_month, u_all.device) + w0) % MONTHS_PER_YEAR,
             )
             blk = self._sample_window(cond, field_ctx, nb, n_steps, generator)
             field_hist = torch.cat([field_hist, blk], dim=1)

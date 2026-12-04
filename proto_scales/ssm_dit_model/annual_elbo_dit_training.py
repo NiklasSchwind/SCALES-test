@@ -59,6 +59,11 @@ class ForcingHistoryWindowDataset(LongHorizonWindowDataset):
     as starting the pathway there, so this trains for users who pass less
     GSAT history than back to preindustrial. Each item then also returns its
     history; the 7-tuple of the parent becomes an 8-tuple.
+
+    The calendar month (7th entry) counts from the trajectory start, i.e.
+    includes the chunk's offset; the parent counts from the chunk start,
+    which puts chunks whose offset is not a whole number of years (e.g.
+    chunk_skip 450) out of phase.
     """
 
     def __init__(self, tas, pr, u, u_pre, offsets, context_len, horizon, stride=7,
@@ -77,6 +82,8 @@ class ForcingHistoryWindowDataset(LongHorizonWindowDataset):
     def __getitem__(self, idx):
         item = super().__getitem__(idx)
         s, st = self.index[idx]
+        sm = (int(self.offsets[s]) + st + self.data_start_month) % MONTHS_PER_YEAR
+        item = item[:6] + (np.int64(sm),)
         hist = self.u_full[s][st:st + self.P].copy()
         if self.trunc_frac > 0 and self.rng.random() < self.trunc_frac:
             avail_y = min(self.P, int(self.offsets[s]) + st) // MONTHS_PER_YEAR
@@ -456,11 +463,10 @@ def run_train(
         tr_losses = []
         for batch in train_dl:
             tas_c, pr_c, u_c, tas_f, pr_f, u_f, sm, u_h = to_dev(batch)
-            # Windows in a batch may start in different calendar months. The
-            # month embedding is built from a scalar phase, so batch on a
-            # single phase: take the first item's. Strides coprime with 12
-            # mean all phases are seen across an epoch.
-            start_month = int(sm[0].item())
+            # Windows in a batch start in different calendar months: one
+            # phase per item. Strides coprime with 12 mean all phases are
+            # seen across an epoch.
+            start_month = sm.to(device)
             blocks = rng.choice(n_blocks, size=blocks_per_step, replace=False).tolist()
             if enc_context_min < enc_context_len:
                 # Random encoder read length, so the GRU (h0 = 0) sees a range
@@ -530,7 +536,7 @@ def run_train(
                 t_strat = torch.linspace(0.0, 1.0, B, device=device)
                 v, p = raw_model.loss(
                     tas_c, pr_c, u_c, tas_f, pr_f, u_f,
-                    block_idx=val_blocks, start_month=int(sm[0].item()),
+                    block_idx=val_blocks, start_month=sm.to(device),
                     t=t_strat, return_parts=True, u_pre=u_h)
                 va_losses.append(v.item())
                 for k in va_per_block:

@@ -54,13 +54,14 @@ def forcing_prefixes(data_arrays, n, n_skip):
     Same one-month lead as `prepare_train_data` (u at i+1 goes with y at i):
     the chunk at offset i has u = g[i+1 : i+1+n], so its history is g[1 : i+1].
 
-    Returns (u_pre [Nc, P, 1], offsets [Nc], first u of each chunk [Nc]);
-    the last is only for checking alignment against the chunked arrays.
+    Returns (u_pre [Nc, P, 1], offsets [Nc], first u of each chunk [Nc],
+    trajectory index of each chunk [Nc]); the first u is only for checking
+    alignment against the chunked arrays.
     """
     T_max = max(d.shape[1] for d in data_arrays)
     P = int(np.ceil(T_max / 12.0)) * 12
-    pres, offs, firsts = [], [], []
-    for d in data_arrays:
+    pres, offs, firsts, trajs = [], [], [], []
+    for k, d in enumerate(data_arrays):
         g = d[0, 1:]                       # shifted GSAT, g[k] goes with y[k]
         for i in np.arange(0, d.shape[1] - n - 1, n_skip):
             h = np.full(P, g[0], dtype=np.float64)
@@ -69,16 +70,19 @@ def forcing_prefixes(data_arrays, n, n_skip):
             pres.append(h)
             offs.append(int(i))
             firsts.append(g[i])
+            trajs.append(k)
     return (np.stack(pres)[..., None], np.asarray(offs, dtype=np.int64),
-            np.asarray(firsts))
+            np.asarray(firsts), np.asarray(trajs, dtype=np.int64))
 
 
-def load_data(model_path, train_scenarios, n=N, n_skip=n_skip, with_history=False):
+def load_data(model_path, train_scenarios, n=N, n_skip=n_skip, with_history=False,
+              return_traj=False):
     """
     Identical to the other training scripts; returns (tas, pr, u) as [N, T, D].
     With `with_history`, also (u_pre [N, P, 1], offsets [N]): each chunk's GSAT
     history back to its trajectory start (see `forcing_prefixes`), shuffled
-    with the chunks.
+    with the chunks. With `return_traj` as well, also the trajectory (file)
+    index of each chunk [N], so chunks of the same run can be told apart.
     """
     potential_files = prep.get_all_files_(model_path)
 
@@ -138,19 +142,19 @@ def load_data(model_path, train_scenarios, n=N, n_skip=n_skip, with_history=Fals
     out = (y[:, :, :regions], y[:, :, -regions:], u)
     if not with_history:
         return out
-    u_pre, offsets, g_first = forcing_prefixes(train_data_np, n, n_skip)
+    u_pre, offsets, g_first, traj = forcing_prefixes(train_data_np, n, n_skip)
     if not np.allclose(g_first, train_data_input[0, 0, :]):
         raise RuntimeError("forcing_prefixes is out of step with prepare_all_train_data")
     # Same permutation as shuffle_train_data (it reseeds with 42).
     np.random.seed(42)
     perm = np.random.permutation(train_data_input.shape[2])
-    return out + (u_pre[perm], offsets[perm])
+    out = out + (u_pre[perm], offsets[perm])
+    return out + (traj[perm],) if return_traj else out
 
 
-if __name__ == "__main__":
-    faulthandler.enable()
-    _local_rank = int(os.environ.get("LOCAL_RANK", 0))
-
+def build_arg_parser():
+    """The CLI, as a function so `train_multi_esm_elbo_dit` can extend it
+    with the same argument names (run loaders map config.txt by name)."""
     p = argparse.ArgumentParser(
         description="ELBO-latent outpainting DiT for climate projections")
     p.add_argument("--cluster", type=str, help="Cluster name ASC or IIASA")
@@ -274,6 +278,14 @@ if __name__ == "__main__":
     p.add_argument("--weights_key", type=str, default="model", choices=["model", "ema"],
                    help="Which weights to take from an epoch checkpoint {model, ema}; ignored for a bare state dict such as model_out")
     p.add_argument("--ckpt_every", type=int, default=10)
+    return p
+
+
+if __name__ == "__main__":
+    faulthandler.enable()
+    _local_rank = int(os.environ.get("LOCAL_RANK", 0))
+
+    p = build_arg_parser()
 
     args = p.parse_args()
     if args.ssm_only and args.freeze_ssm:

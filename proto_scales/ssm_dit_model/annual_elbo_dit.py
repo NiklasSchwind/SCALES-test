@@ -78,6 +78,7 @@ import torch.nn as nn
 from proto_scales.ssm_dit_model.annual_ssm import (
     MONTHS_PER_YEAR, broadcast_to_monthly, diag_gaussian_kl_per_dim, to_annual)
 from proto_scales.ssm_dit_model.annual_ssm_dit import AnnualSSMOutpaintingDiT
+from proto_scales.ssm_dit_model.conditioning import as_phase, month_index
 from proto_scales.ssm_dit_model.memory_kernel import MultiTimescaleMemory
 
 MONTHS = 12
@@ -837,7 +838,8 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
         `dit_residual`; the latent-process objective alone if `ssm_only`.
         `u_pre` [B, P, u_dim]: monthly forcing before the context (P whole
         years, e.g. back to the trajectory start, padded with its first
-        value); used by the forcing pathway only.
+        value); used by the forcing pathway only. `start_month`: calendar
+        month of tas_ctx[:, 0], an int or a [B] tensor (one per item).
         """
         if self.ssm_only:
             aux, parts = self.ssm_aux_loss(tas_ctx, pr_ctx, u_ctx, tas_fut, pr_fut, u_fut,
@@ -850,7 +852,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
                                            u_pre=u_pre)
         field_all = torch.cat([torch.cat([tas_ctx, tas_fut], dim=1),
                                torch.cat([pr_ctx, pr_fut], dim=1)], dim=-1)[:, off:]
-        start_month = int(start_month) + off
+        start_month = as_phase(start_month, tas_ctx.device) + off
         if self.dit_residual:
             field_all = field_all - base
         zc = self._cond_z(z_all, base)
@@ -1021,7 +1023,8 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
             field_ctx = (hist_true if tf else hist)[:, w0:bs]
             cond = self.window_conditioning(
                 z_win=zc[:, win], u_win=u_all[:, win], field_ctx=field_ctx,
-                n_block=nb, start_month=(int(start_month) + off + w0) % MONTHS_PER_YEAR)
+                n_block=nb,
+                start_month=(as_phase(start_month, u_all.device) + off + w0) % MONTHS_PER_YEAR)
             blk = self._sample_window(cond, field_ctx, nb, n_steps, generator)
             hist = torch.cat([hist, blk], dim=1)
             out.append(blk)
@@ -1067,8 +1070,7 @@ class BaselineConditioning(nn.Module):
         last = mem_y_ctx[:, -1:] if n_ctx > 0 else mem_y_ctx.new_zeros(
             B, 1, mem_y_ctx.shape[-1])
         mem_y = torch.cat([mem_y_ctx, last.expand(B, n_total - n_ctx, -1)], dim=1)
-        months = (torch.arange(n_total, device=z.device) + int(start_month)) % MONTHS_PER_YEAR
-        m_emb = self.month_embed(months).unsqueeze(0).expand(B, -1, -1)
+        m_emb = self.month_embed(month_index(start_month, n_total, z.device)).expand(B, -1, -1)
         c = torch.cat([zz, self.base_proj(base), self.field_mem_proj(mem_y), m_emb, u_full], dim=-1)
         return self.proj(c)
 

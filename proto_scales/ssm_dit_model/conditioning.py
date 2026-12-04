@@ -32,6 +32,26 @@ import torch.nn as nn
 from proto_scales.ssm_dit_model.memory_kernel import MultiTimescaleMemory, MONTHS_PER_YEAR
 
 
+def as_phase(start_month, device=None):
+    """
+    Calendar month of a window's first step: an int for the whole batch, or a
+    [B] long tensor, one per item (windows in a training batch start in
+    different months). A one-element tensor becomes an int.
+    """
+    if isinstance(start_month, torch.Tensor) and start_month.numel() > 1:
+        return start_month.to(device=device, dtype=torch.long).reshape(-1)
+    return int(start_month)
+
+
+def month_index(start_month, n, device):
+    """Calendar month (0-11) of n consecutive steps: [1, n] or [B, n]."""
+    sm = as_phase(start_month, device)
+    ar = torch.arange(n, device=device)
+    if isinstance(sm, int):
+        return ((ar + sm) % MONTHS_PER_YEAR).unsqueeze(0)
+    return (sm.unsqueeze(1) + ar) % MONTHS_PER_YEAR
+
+
 class SSMLatentEncoder(nn.Module):
     """
     Wraps a `scales_ssm_cross_corr_osc_trans.DeepSSMPatternConditioned` and
@@ -189,7 +209,8 @@ class ConditioningBuilder(nn.Module):
         field_ctx : [B, Tc, 2*y_dim]    observed field over the context only
         n_ctx     : int, context length
         n_total   : int, context + horizon
-        start_month : calendar month index (0-11) of the first step
+        start_month : calendar month index (0-11) of the first step, an int
+                    or a [B] tensor (one per item)
 
         The field memory is computed from the context field only and then held
         constant across the future window. It cannot be computed from the future
@@ -209,8 +230,7 @@ class ConditioningBuilder(nn.Module):
         mem_y = torch.cat([mem_y_ctx, last.expand(B, n_total - n_ctx, -1)], dim=1)
         mem_y = self.field_mem_proj(mem_y)                          # [B,T,rank]
 
-        months = (torch.arange(n_total, device=device) + int(start_month)) % MONTHS_PER_YEAR
-        m_emb = self.month_embed(months).unsqueeze(0).expand(B, -1, -1)
+        m_emb = self.month_embed(month_index(start_month, n_total, device)).expand(B, -1, -1)
 
         c = torch.cat([z, mem_u, mem_y, m_emb, u_full], dim=-1)
         return self.proj(c)

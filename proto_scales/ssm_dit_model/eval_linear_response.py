@@ -1,0 +1,342 @@
+"""
+Can a response to GSAT history, fitted without SSP126, predict SSP126?
+
+A test independent of any SSM/DiT training. It separates two explanations
+for the leave-SSP126-out SOO error (the SSM warms steadily after about 2065,
+ACCESS plateaus until about 2150 and then warms):
+
+  - one linear response to GSAT history explains all scenarios, and the
+    SSM's forcing pathway does not find it   -> `linear` predicts SSP126 well
+  - the slow regional response depends on the warming level (e.g. the SOO
+    delay differs between ssp534-over's high peak and SSP126's low plateau)
+                                             -> `linear` fails like the SSM,
+                                                `quadratic` does better
+
+Models, fitted per region on annual means of every member of the training
+scenarios, each member driven by its own GSAT:
+    pattern     tas = a + b g_t                    (instantaneous pattern scaling)
+    linear      tas = a + b g_t + sum_k c_k m_k,t  with m_k an exponential
+                filter of GSAT, timescale tau_k (default 13 values, 1 to 1000
+                yr, log-spaced), started in equilibrium with the first year,
+                like the model's reservoirs: a linear response with any
+                sum-of-exponentials kernel.
+    quadratic   linear + squares of [g, m_k] + g * m_k: a response whose
+                size and timing may depend on the warming level.
+Ridge in standardised features; each training scenario gets the same total
+weight whatever its number of members and years. The ridge strength is picked
+per model by leave-one-scenario-out CV over the training scenarios, which is
+itself a generalisation table (which scenarios the others predict) and is
+printed.
+
+Run on the cluster from the repo root, e.g.
+
+    python -m proto_scales.ssm_dit_model.eval_linear_response --cluster IIASA \
+        --run_dir outputs_ssm_scales/annual_elbo_dit_<leave-SSP126-out run> \
+        --test_scenarios ssp126 --region SOO
+
+`--run_dir` takes the training scenarios from its train_scenarios.txt
+(otherwise `--train_scenarios`, default the training script's list).
+
+Output (in --out, default <run_dir>/linear_response or ./linear_response):
+    loso.csv              leave-one-scenario-out RMSE per scenario and model
+    test_errors.csv       bias / RMSE per region, model and period, test scenarios
+    response_<region>.png ensemble means: ESM, GSAT and the three models for
+                          the --show scenarios, minus-ESM below, and the
+                          linear / quadratic step responses (warming-level
+                          dependence shows as differently shaped normalised
+                          curves for 1, 2 and 4 K steps)
+    predictions.npz       ensemble-mean predictions per scenario and model, for
+                          overlaying with eval_elbo_dit_bias output
+"""
+
+import argparse
+import os
+import pickle
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.signal import lfilter
+
+from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
+from proto_scales.train_annual_elbo_dit import TRAIN_SCENARIOS
+
+MONTHS = 12
+KINDS = ("pattern", "linear", "quadratic")
+STYLE = {"pattern": dict(color="grey", lw=1.2),
+         "linear": dict(color="tab:blue", lw=1.5),
+         "quadratic": dict(color="tab:purple", lw=1.5, ls="--")}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# features and fitting
+# ─────────────────────────────────────────────────────────────────────────────
+def filter_bank(g, taus):
+    """[Y] annual GSAT -> [Y, 1 + K]: g and its exponential filters, each
+    started in equilibrium with g[0]: m_t = m_{t-1} + a (g_t - m_{t-1})."""
+    cols = [g]
+    for tau in taus:
+        a = 1.0 - np.exp(-1.0 / tau)
+        m, _ = lfilter([a], [1.0, -(1.0 - a)], g, zi=[(1.0 - a) * g[0]])
+        cols.append(m)
+    return np.stack(cols, axis=1)
+
+
+def features(g, taus, kind):
+    B = filter_bank(g, taus)
+    if kind == "pattern":
+        return B[:, :1]
+    if kind == "linear":
+        return B
+    return np.concatenate([B, B ** 2, B[:, :1] * B[:, 1:]], axis=1)
+
+
+def suff_stats(Xs, Ys):
+    """Weighted sufficient statistics of one scenario: every member gets
+    1 / n_members, spread evenly over its years."""
+    n = len(Xs)
+    W = 0.0
+    sx = sy = Sxx = Sxy = 0.0
+    for X, Y in zip(Xs, Ys):
+        w = 1.0 / (n * len(X))
+        W += w * len(X)
+        sx = sx + w * X.sum(0)
+        sy = sy + w * Y.sum(0)
+        Sxx = Sxx + w * X.T @ X
+        Sxy = Sxy + w * X.T @ Y
+    return dict(W=W, sx=sx, sy=sy, Sxx=Sxx, Sxy=Sxy)
+
+
+def fit(stats, lam):
+    """Ridge in standardised features from summed sufficient statistics.
+    Returns (beta [F, R], intercept [R])."""
+    W = sum(s["W"] for s in stats)
+    sx = sum(s["sx"] for s in stats)
+    sy = sum(s["sy"] for s in stats)
+    mx, my = sx / W, sy / W
+    Cxx = sum(s["Sxx"] for s in stats) - W * np.outer(mx, mx)
+    Cxy = sum(s["Sxy"] for s in stats) - W * np.outer(mx, my)
+    var = np.clip(np.diag(Cxx), 1e-12, None)
+    beta = np.linalg.solve(Cxx + lam * np.diag(var), Cxy)
+    return beta, my - mx @ beta
+
+
+def ens_mean(arrs):
+    """Mean over members of [Y_m, ...] arrays aligned at their start (NaN past
+    a member's end)."""
+    Y = max(len(a) for a in arrs)
+    out = np.full((len(arrs), Y) + arrs[0].shape[1:], np.nan)
+    for i, a in enumerate(arrs):
+        out[i, :len(a)] = a
+    return np.nanmean(out, axis=0)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# data
+# ─────────────────────────────────────────────────────────────────────────────
+def annual(x):
+    Y = x.shape[0] // MONTHS
+    return x[:Y * MONTHS].reshape(Y, MONTHS, *x.shape[1:]).mean(1)
+
+
+def load(model_path, scenarios, cache):
+    if cache and os.path.exists(cache):
+        with open(cache, "rb") as f:
+            data, regions = pickle.load(f)
+        missing = [s for s in scenarios if s not in data]
+        if not missing:
+            print(f"[data] from cache {cache}")
+            return {s: data[s] for s in scenarios}, regions
+    else:
+        data, regions, missing = {}, None, list(scenarios)
+    trajs, regions = load_trajectories(model_path, missing)
+    for t in trajs:
+        s = t["name"].split(":")[0]
+        data.setdefault(s, []).append(dict(g=annual(t["u"][:, 0]), tas=annual(t["tas"])))
+    if cache:
+        with open(cache, "wb") as f:
+            pickle.dump((data, regions), f)
+    absent = [s for s in scenarios if s not in data]
+    if absent:
+        raise SystemExit(f"no files for scenarios {absent} in {model_path}")
+    return {s: data[s] for s in scenarios}, regions
+
+
+def calendar(scen, Y, start):
+    """Calendar years for SSPs (historical start), years since start otherwise."""
+    return start + np.arange(Y) if scen.startswith("ssp") else np.arange(Y)
+
+
+PERIODS = {"<2015": (None, 2015), "2015-2100": (2015, 2101),
+           "2101-2200": (2101, 2201), "2201+": (2201, None)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--cluster", default="IIASA", choices=list(MODEL_PATHS))
+    p.add_argument("--esm", default="ACCESS-ESM1-5")
+    p.add_argument("--run_dir", default=None,
+                   help="Training run: its train_scenarios.txt defines the training set")
+    p.add_argument("--train_scenarios", nargs="+", default=None)
+    p.add_argument("--test_scenarios", nargs="+", default=["ssp126"])
+    p.add_argument("--show", nargs="+", default=["ssp534-over", "ssp126"],
+                   help="Scenarios to plot")
+    p.add_argument("--region", default="SOO")
+    p.add_argument("--taus", nargs="+", type=float,
+                   default=list(np.logspace(0, 3, 13)), help="Filter timescales (yr)")
+    p.add_argument("--ridges", nargs="+", type=float,
+                   default=[1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1])
+    p.add_argument("--traj_start_year", type=int, default=1850)
+    p.add_argument("--out", default=None)
+    p.add_argument("--no_cache", action="store_true")
+    args = p.parse_args()
+
+    if args.train_scenarios is not None:
+        train = args.train_scenarios
+    elif args.run_dir is not None:
+        with open(os.path.join(args.run_dir, "train_scenarios.txt")) as f:
+            train = [l.strip() for l in f if l.strip()]
+    else:
+        train = list(TRAIN_SCENARIOS)
+    leak = sorted(set(train) & set(args.test_scenarios))
+    if leak:
+        print(f"[warn] test scenarios also in training: {leak} (in-sample test)")
+    out = args.out or os.path.join(args.run_dir or ".", "linear_response")
+    os.makedirs(out, exist_ok=True)
+    print(f"[setup] train: {train}\n[setup] test: {args.test_scenarios}")
+
+    scens = list(dict.fromkeys(train + args.test_scenarios + args.show))
+    path = MODEL_PATHS[args.cluster].format(model=args.esm)
+    cache = None if args.no_cache else os.path.join(out, f"annual_{args.esm}.pkl")
+    data, regions = load(path, scens, cache)
+    ri = regions.index(args.region)
+    taus = np.asarray(args.taus)
+
+    X = {k: {s: [features(m["g"], taus, k) for m in data[s]] for s in scens} for k in KINDS}
+    T = {s: [m["tas"] for m in data[s]] for s in scens}
+    target = {s: ens_mean(T[s]) for s in scens}
+    stats = {k: {s: suff_stats(X[k][s], T[s]) for s in train} for k in KINDS}
+
+    def predict(beta_b, k, s):
+        beta, b = beta_b
+        return ens_mean([x @ beta + b for x in X[k][s]])
+
+    def rmse(a, b):
+        return np.sqrt(np.nanmean((a - b) ** 2, axis=0))      # [R]
+
+    # ---- leave-one-scenario-out: ridge choice + generalisation table --------
+    lam, loso_rows = {}, []
+    for k in KINDS:
+        best = None
+        for l in args.ridges:
+            errs = {s: rmse(predict(fit([stats[k][o] for o in train if o != s], l), k, s),
+                            target[s]) for s in train}
+            score = np.mean([e.mean() for e in errs.values()])
+            if best is None or score < best[0]:
+                best = (score, l, errs)
+        lam[k] = best[1]
+        for s, e in best[2].items():
+            loso_rows.append(dict(scenario=s, model=k, ridge=best[1], members=len(T[s]),
+                                  years=len(target[s]), rmse_region=e[ri],
+                                  rmse_mean_regions=e.mean()))
+    loso = pd.DataFrame(loso_rows)
+    loso.to_csv(os.path.join(out, "loso.csv"), index=False)
+    print(f"\n[loso] leave-one-scenario-out RMSE (K), {args.region} / mean over regions; "
+          f"ridge {lam}")
+    piv = loso.pivot(index="scenario", columns="model",
+                     values=["rmse_region", "rmse_mean_regions"])
+    print(piv.round(3).to_string())
+
+    # ---- final fit on all training scenarios, test --------------------------
+    fits = {k: fit(list(stats[k].values()), lam[k]) for k in KINDS}
+    preds = {k: {s: predict(fits[k], k, s) for s in scens} for k in KINDS}
+    rows = []
+    for s in args.test_scenarios:
+        yrs = calendar(s, len(target[s]), args.traj_start_year)
+        for k in KINDS:
+            d = preds[k][s] - target[s]
+            for name, (lo, hi) in PERIODS.items():
+                sel = np.ones_like(yrs, bool)
+                if lo is not None:
+                    sel &= yrs >= lo
+                if hi is not None:
+                    sel &= yrs < hi
+                if not sel.any():
+                    continue
+                bias = np.nanmean(d[sel], 0)
+                r = np.sqrt(np.nanmean(d[sel] ** 2, 0))
+                for j, reg in enumerate(regions):
+                    rows.append(dict(scenario=s, model=k, period=name, region=reg,
+                                     bias=bias[j], rmse=r[j]))
+    test = pd.DataFrame(rows)
+    test.to_csv(os.path.join(out, "test_errors.csv"), index=False)
+    for s in args.test_scenarios:
+        t = test[test.scenario == s]
+        print(f"\n[test] {s}: ensemble mean of {len(T[s])} members")
+        print(f"  {args.region} bias (K):")
+        order = [q for q in PERIODS if q in set(t.period)]
+        print(t[t.region == args.region].pivot(index="period", columns="model", values="bias")
+              .reindex(order).round(3).to_string())
+        print("  median over regions of |bias| (K):")
+        print(t.assign(abias=t.bias.abs()).groupby(["period", "model"]).abias.median()
+              .unstack().reindex(order).round(3).to_string())
+        worst = (t[(t.model == "linear")].assign(abias=t.bias.abs())
+                 .groupby("region").abias.max().sort_values(ascending=False).head(8))
+        print("  regions with the largest |bias| (linear, any period): "
+              + ", ".join(f"{r} {v:.2f}" for r, v in worst.items()))
+
+    np.savez(os.path.join(out, "predictions.npz"),
+             regions=np.array(regions), **{f"{k}__{s}": preds[k][s] for k in KINDS for s in scens},
+             **{f"esm__{s}": target[s] for s in scens},
+             **{f"gsat__{s}": ens_mean([m["g"] for m in data[s]]) for s in scens})
+
+    # ---- plot ---------------------------------------------------------------
+    show = [s for s in args.show if s in scens]
+    fig, axs = plt.subplots(2, len(show) + 1, figsize=(6 * (len(show) + 1), 7),
+                            gridspec_kw=dict(height_ratios=[3, 2]), squeeze=False)
+    for c, s in enumerate(show):
+        yrs = calendar(s, len(target[s]), args.traj_start_year)
+        g = ens_mean([m["g"] for m in data[s]])
+        tag = "test" if s in args.test_scenarios else ("train" if s in train else "")
+        ax, axd = axs[0, c], axs[1, c]
+        ax.plot(yrs, g, color="tab:green", lw=1.2, label="GSAT")
+        ax.plot(yrs, target[s][:, ri], color="tab:red", lw=1.3, label="ESM")
+        for k in KINDS:
+            ax.plot(yrs, preds[k][s][:, ri], label=k, **STYLE[k])
+            axd.plot(yrs, preds[k][s][:, ri] - target[s][:, ri], **STYLE[k])
+        axd.axhline(0, color="tab:red", lw=0.8)
+        ax.set_title(f"{s} ({tag}, {len(T[s])} members) | {args.region}", fontsize=10)
+        axd.set_ylabel("minus ESM [K]")
+        ax.set_ylabel("Δ tas [K]")
+        axd.set_xlabel("year")
+        ax.legend(fontsize=8)
+        for a in (ax, axd):
+            a.grid(alpha=0.3)
+
+    # step responses: GSAT held at 0 for 50 yr, then a step of size A
+    Y0, Y1 = 50, 500
+    yrs = np.arange(Y1) - Y0
+    for row, k in enumerate(("linear", "quadratic")):
+        ax = axs[row, -1]
+        beta, b = fits[k]
+        base = features(np.zeros(Y1), taus, k) @ beta[:, ri] + b[ri]
+        for A, ls in ((1.0, "-"), (2.0, "--"), (4.0, ":")):
+            g = np.where(np.arange(Y1) >= Y0, A, 0.0)
+            ax.plot(yrs, (features(g, taus, k) @ beta[:, ri] + b[ri] - base) / A,
+                    ls=ls, color=STYLE[k]["color"], label=f"{A:g} K step / {A:g}")
+        ax.set_title(f"{k}: {args.region} response to a GSAT step, per K", fontsize=10)
+        ax.set_xlabel("years after step")
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    path_png = os.path.join(out, f"response_{args.region}.png")
+    fig.savefig(path_png, dpi=130)
+    print(f"\n[out] {out}: loso.csv, test_errors.csv, predictions.npz, "
+          f"{os.path.basename(path_png)}")
+
+
+if __name__ == "__main__":
+    main()
