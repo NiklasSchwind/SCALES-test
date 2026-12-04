@@ -151,17 +151,38 @@ def load(model_path, scenarios, cache):
             return {s: data[s] for s in scenarios}, regions
     else:
         data, regions, missing = {}, None, list(scenarios)
-    trajs, regions = load_trajectories(model_path, missing)
+    trajs, new_regions = load_trajectories(model_path, missing)
+    regions = new_regions or regions
     for t in trajs:
         s = t["name"].split(":")[0]
         data.setdefault(s, []).append(dict(g=annual(t["u"][:, 0]), tas=annual(t["tas"])))
-    if cache:
+    if cache and trajs:
         with open(cache, "wb") as f:
             pickle.dump((data, regions), f)
+        print(f"[data] cached in {cache}", flush=True)
     absent = [s for s in scenarios if s not in data]
     if absent:
-        raise SystemExit(f"no files for scenarios {absent} in {model_path}")
-    return {s: data[s] for s in scenarios}, regions
+        print(f"[warn] no files for scenarios {absent} in {model_path}", flush=True)
+    return {s: data[s] for s in scenarios if s in data}, regions
+
+
+def drop_nonfinite(data, regions):
+    """Drop members whose GSAT or tas is not finite anywhere; report what went."""
+    for s, members in data.items():
+        keep = []
+        for i, m in enumerate(members):
+            bad_g = ~np.isfinite(m["g"])
+            bad_t = ~np.isfinite(m["tas"])
+            if bad_g.any() or bad_t.any():
+                cols = [regions[j] for j in np.flatnonzero(bad_t.any(0))][:6]
+                print(f"[data] {s} member {i}: dropped, non-finite GSAT years "
+                      f"{int(bad_g.sum())}, tas regions {cols}", flush=True)
+            else:
+                keep.append(m)
+        if not keep:
+            raise SystemExit(f"{s}: no member without non-finite values")
+        data[s] = keep
+    return data
 
 
 def calendar(scen, Y, start):
@@ -212,7 +233,25 @@ def main():
     path = MODEL_PATHS[args.cluster].format(model=args.esm)
     cache = None if args.no_cache else os.path.join(out, f"annual_{args.esm}.pkl")
     data, regions = load(path, scens, cache)
+    data = drop_nonfinite(data, regions)
+    # Like training (`load_data` skips scenarios without files): drop missing
+    # training / plot scenarios, but a missing test scenario is an error.
+    missing_test = [s for s in args.test_scenarios if s not in data]
+    if missing_test:
+        raise SystemExit(f"no files for test scenarios {missing_test}")
+    skipped = [s for s in train if s not in data]
+    if skipped:
+        print(f"[warn] training scenarios without files, skipped (as in training): {skipped}",
+              flush=True)
+    train = [s for s in train if s in data]
+    scens = [s for s in scens if s in data]
+    if args.region not in regions:
+        raise SystemExit(f"region {args.region!r} not in the data; regions: {regions}")
     ri = regions.index(args.region)
+    for s in scens:
+        print(f"[data] {s}: {len(data[s])} members, "
+              f"{min(len(m['g']) for m in data[s])}-{max(len(m['g']) for m in data[s])} yr",
+              flush=True)
     taus = np.asarray(args.taus)
 
     X = {k: {s: [features(m["g"], taus, k) for m in data[s]] for s in scens} for k in KINDS}
@@ -228,6 +267,7 @@ def main():
         return np.sqrt(np.nanmean((a - b) ** 2, axis=0))      # [R]
 
     # ---- leave-one-scenario-out: ridge choice + generalisation table --------
+    print("[fit] leave-one-scenario-out ridge selection ...", flush=True)
     lam, loso_rows = {}, []
     for k in KINDS:
         best = None
@@ -294,6 +334,7 @@ def main():
              **{f"gsat__{s}": ens_mean([m["g"] for m in data[s]]) for s in scens})
 
     # ---- plot ---------------------------------------------------------------
+    print("[plot] ...", flush=True)
     show = [s for s in args.show if s in scens]
     fig, axs = plt.subplots(2, len(show) + 1, figsize=(6 * (len(show) + 1), 7),
                             gridspec_kw=dict(height_ratios=[3, 2]), squeeze=False)
