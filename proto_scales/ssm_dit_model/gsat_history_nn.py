@@ -1,0 +1,175 @@
+"""
+Small sequence models on the GSAT trajectory, for `eval_linear_response`.
+
+The most flexible "function of GSAT history" in that comparison: a causal GRU
+or causal Transformer over yearly GSAT summary features, mapping each year to
+the regional tas of that year. Mirrors the GSAT encoder of the first (u-only)
+SCALES DiT: a causal Transformer over the annual GSAT series plus explicit
+causal summaries of the path. CPU is enough (one value per year, a few hundred
+trajectories).
+
+Inputs per year (`summary_features`):
+    g, 10-yr mean, 10- and 50-yr trends (K per decade), running maximum,
+    overshoot depth (max - g)
+  with `clock=True` also, as in the old DiT, the start-dependent ones:
+    elapsed years / 100, cumulative integral / 100, running mean.
+
+Training: MSE in K over all regions, members sampled with the same scenario
+balance as the ridge fits (every scenario the same total weight), Adam with
+cosine decay, early stopping on one held-out member per scenario (same
+forcing, different noise: this stops fitting noise, it does not tune for
+scenario generalisation). Several seeds; predictions are averaged over them.
+"""
+
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+def _trail(g, w, kern):
+    """out[t] = sum_j kern[j] g[t - w + 1 + j] (oldest first), padded with g[0]."""
+    gp = np.concatenate([np.full(w - 1, g[0]), g])
+    return np.convolve(gp, kern[::-1], mode="valid")
+
+
+def summary_features(g, clock=False):
+    """[Y] annual GSAT -> [Y, F] causal summaries of the path."""
+    def trend(w):
+        x = np.arange(w) - (w - 1) / 2.0
+        return _trail(g, w, x / (x ** 2).sum()) * 10.0
+    gmax = np.maximum.accumulate(g)
+    cols = [g, _trail(g, 10, np.full(10, 0.1)), trend(10), trend(50), gmax, gmax - g]
+    if clock:
+        t = np.arange(len(g), dtype=float)
+        cum = np.cumsum(g)
+        cols += [t / 100.0, cum / 100.0, cum / (t + 1.0)]
+    return np.stack(cols, axis=1)
+
+
+class SeqNet(nn.Module):
+    """Causal GRU or Transformer encoder + linear head (with a skip from the
+    input features). The Transformer has no positional encoding: only the
+    causal mask, so it gets no explicit clock."""
+
+    def __init__(self, n_feat, n_out, kind="gru", hidden=64, layers=2, heads=4):
+        super().__init__()
+        self.kind = kind
+        self.inp = nn.Linear(n_feat, hidden)
+        if kind == "gru":
+            self.enc = nn.GRU(hidden, hidden, num_layers=layers, batch_first=True)
+        elif kind == "transformer":
+            layer = nn.TransformerEncoderLayer(hidden, heads, 2 * hidden, dropout=0.0,
+                                               batch_first=True, norm_first=True)
+            self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        else:
+            raise ValueError(f"unknown kind {kind}")
+        self.head = nn.Linear(hidden + n_feat, n_out)
+
+    def forward(self, x):
+        h = self.inp(x)
+        if self.kind == "gru":
+            h, _ = self.enc(h)
+        else:
+            Y = x.shape[1]
+            mask = torch.triu(torch.full((Y, Y), float("-inf"), device=x.device), 1)
+            h = self.enc(h, mask=mask)
+        return self.head(torch.cat([h, x], dim=-1))
+
+
+def _pad(arrs, Y, fill=0.0):
+    out = np.full((len(arrs), Y) + arrs[0].shape[1:], fill, dtype=np.float32)
+    for i, a in enumerate(arrs):
+        out[i, :len(a)] = a
+    return out
+
+
+class NNResponse:
+    """
+    Fit on {scenario: [members]} where a member is dict(g [Y], tas [Y, R]);
+    `predict(members)` -> ensemble mean [Y, R], averaged over seeds.
+    """
+
+    def __init__(self, kind="gru", hidden=64, layers=2, steps=1500, lr=3e-3,
+                 batch=32, seeds=3, clock=False, val_every=50, threads=None, verbose=True):
+        self.kind, self.hidden, self.layers = kind, hidden, layers
+        self.steps, self.lr, self.batch, self.seeds = steps, lr, batch, seeds
+        self.clock, self.val_every, self.verbose = clock, val_every, verbose
+        if threads:
+            torch.set_num_threads(int(threads))
+        self.models = []
+
+    def _feats(self, m):
+        return summary_features(m["g"], self.clock)
+
+    def fit(self, data):
+        scens = list(data)
+        tr, va, w = [], [], []
+        for s in scens:
+            ms = data[s]
+            hold = len(ms) - 1 if len(ms) > 1 else None
+            for i, m in enumerate(ms):
+                if i == hold:
+                    va.append(m)
+                else:
+                    tr.append(m)
+                    w.append(1.0 / (len(scens) * (len(ms) - (hold is not None))))
+        Xtr = [self._feats(m) for m in tr]
+        cat = np.concatenate(Xtr)
+        self.mu, self.sd = cat.mean(0), cat.std(0) + 1e-6
+        Y = max(len(m["g"]) for m in tr + va)
+        def tensors(ms):
+            X = _pad([(self._feats(m) - self.mu) / self.sd for m in ms], Y)
+            T = _pad([m["tas"] for m in ms], Y)
+            M = _pad([np.ones(len(m["g"])) for m in ms], Y)
+            return torch.from_numpy(X), torch.from_numpy(T), torch.from_numpy(M)
+        Xt, Tt, Mt = tensors(tr)
+        Xv, Tv, Mv = tensors(va) if va else (None, None, None)
+        p = torch.as_tensor(np.asarray(w) / np.sum(w), dtype=torch.double)
+
+        def loss_fn(net, X, T, M):
+            r2 = ((net(X) - T) ** 2).mean(-1)
+            return (r2 * M).sum() / M.sum()
+
+        self.models = []
+        for seed in range(self.seeds):
+            t0 = time.time()
+            torch.manual_seed(seed)
+            g = torch.Generator().manual_seed(seed)
+            net = SeqNet(Xt.shape[-1], Tt.shape[-1], self.kind, self.hidden, self.layers)
+            opt = torch.optim.AdamW(net.parameters(), lr=self.lr, weight_decay=1e-4)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, self.steps)
+            best, best_state = float("inf"), None
+            for step in range(1, self.steps + 1):
+                idx = torch.multinomial(p, self.batch, replacement=True, generator=g)
+                loss = loss_fn(net, Xt[idx], Tt[idx], Mt[idx])
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+                sched.step()
+                if Xv is not None and (step % self.val_every == 0 or step == self.steps):
+                    with torch.no_grad():
+                        v = float(loss_fn(net, Xv, Tv, Mv))
+                    if v < best:
+                        best = v
+                        best_state = {k: x.clone() for k, x in net.state_dict().items()}
+            if best_state is not None:
+                net.load_state_dict(best_state)
+            net.eval()
+            self.models.append(net)
+            if self.verbose:
+                print(f"[nn] {self.kind} seed {seed}: best held-out-member RMSE "
+                      f"{np.sqrt(best):.3f} K ({time.time() - t0:.0f} s)", flush=True)
+        return self
+
+    @torch.no_grad()
+    def predict(self, members):
+        Y = max(len(m["g"]) for m in members)
+        X = torch.from_numpy(_pad([(self._feats(m) - self.mu) / self.sd for m in members], Y))
+        P = np.mean([net(X).numpy() for net in self.models], axis=0)     # [N, Y, R]
+        out = np.full(P.shape, np.nan)
+        for i, m in enumerate(members):
+            out[i, :len(m["g"])] = P[i, :len(m["g"])]
+        return np.nanmean(out, axis=0)

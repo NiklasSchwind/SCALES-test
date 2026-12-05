@@ -78,6 +78,7 @@ import pandas as pd
 from scipy.signal import lfilter
 
 from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
+from proto_scales.ssm_dit_model.gsat_history_nn import NNResponse
 from proto_scales.train_annual_elbo_dit import TRAIN_SCENARIOS
 
 MONTHS = 12
@@ -87,7 +88,10 @@ STYLE = {"pattern": dict(color="grey", lw=1.2),
          "prefilter": dict(color="tab:orange", lw=1.5, ls="-."),
          "quadratic": dict(color="tab:purple", lw=1.5, ls="--"),
          "path": dict(color="tab:brown", lw=1.5),
-         "path+clock": dict(color="black", lw=1.2, ls=":")}
+         "path+clock": dict(color="black", lw=1.2, ls=":"),
+         "gru": dict(color="tab:cyan", lw=1.6),
+         "transformer": dict(color="tab:olive", lw=1.6)}
+NN_KINDS = ("gru", "transformer")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -244,6 +248,27 @@ def main():
     p.add_argument("--traj_start_year", type=int, default=1850)
     p.add_argument("--out", default=None)
     p.add_argument("--no_cache", action="store_true")
+    p.add_argument("--cache", default=None,
+                   help="Path of the annual-data cache (default <out>/annual_<esm>.pkl). With "
+                        "a complete cache no data files are read, e.g. to run on a laptop")
+    p.add_argument("--plot_kinds", nargs="+", default=["pattern", "linear", "prefilter",
+                                                       "path+clock"],
+                   help="Ridge fits to draw (the --nn models are always drawn)")
+    g = p.add_argument_group("sequence models on the GSAT trajectory (CPU is enough)")
+    g.add_argument("--nn", nargs="*", default=[], choices=list(NN_KINDS),
+                   help="Also fit these, e.g. --nn gru transformer")
+    g.add_argument("--nn_seeds", type=int, default=3)
+    g.add_argument("--nn_steps", type=int, default=1500)
+    g.add_argument("--nn_hidden", type=int, default=64)
+    g.add_argument("--nn_layers", type=int, default=2)
+    g.add_argument("--nn_lr", type=float, default=3e-3)
+    g.add_argument("--nn_clock", action="store_true",
+                   help="Add the old DiT's start-dependent inputs (elapsed time, cumulative "
+                        "integral, running mean)")
+    g.add_argument("--nn_loso", action="store_true",
+                   help="Leave-one-scenario-out table for the nn models too (one fit per "
+                        "training scenario and seed: slower)")
+    g.add_argument("--nn_threads", type=int, default=None, help="torch CPU threads")
     args = p.parse_args()
 
     if args.train_scenarios is not None:
@@ -262,7 +287,7 @@ def main():
 
     scens = list(dict.fromkeys(train + args.test_scenarios + args.show))
     path = MODEL_PATHS[args.cluster].format(model=args.esm)
-    cache = None if args.no_cache else os.path.join(out, f"annual_{args.esm}.pkl")
+    cache = None if args.no_cache else (args.cache or os.path.join(out, f"annual_{args.esm}.pkl"))
     data, regions = load(path, scens, cache)
     data = drop_nonfinite(data, regions)
     # Like training (`load_data` skips scenarios without files): drop missing
@@ -313,6 +338,24 @@ def main():
             loso_rows.append(dict(scenario=s, model=k, ridge=best[1], members=len(T[s]),
                                   years=len(target[s]), rmse_region=e[ri],
                                   rmse_mean_regions=e.mean()))
+    # ---- sequence models -----------------------------------------------------
+    nn_kw = dict(hidden=args.nn_hidden, layers=args.nn_layers, steps=args.nn_steps,
+                 lr=args.nn_lr, seeds=args.nn_seeds, clock=args.nn_clock,
+                 threads=args.nn_threads)
+    nn_models = {}
+    for k in args.nn:
+        print(f"[nn] fitting {k} on all training scenarios "
+              f"({'with' if args.nn_clock else 'without'} clock inputs) ...", flush=True)
+        nn_models[k] = NNResponse(kind=k, **nn_kw).fit({s: data[s] for s in train})
+        if args.nn_loso:
+            for s in train:
+                print(f"[nn] {k} leave out {s} ...", flush=True)
+                m = NNResponse(kind=k, verbose=False, **nn_kw).fit(
+                    {o: data[o] for o in train if o != s})
+                e = rmse(m.predict(data[s]), target[s])
+                loso_rows.append(dict(scenario=s, model=k, ridge=np.nan, members=len(T[s]),
+                                      years=len(target[s]), rmse_region=e[ri],
+                                      rmse_mean_regions=e.mean()))
     loso = pd.DataFrame(loso_rows)
     loso.to_csv(os.path.join(out, "loso.csv"), index=False)
     print(f"\n[loso] leave-one-scenario-out RMSE (K), {args.region} / mean over regions; "
@@ -324,10 +367,13 @@ def main():
     # ---- final fit on all training scenarios, test --------------------------
     fits = {k: fit(list(stats[k].values()), lam[k]) for k in KINDS}
     preds = {k: {s: predict(fits[k], k, s) for s in scens} for k in KINDS}
+    for k, m in nn_models.items():
+        preds[k] = {s: m.predict(data[s]) for s in scens}
+    methods = list(KINDS) + list(nn_models)
     rows = []
     for s in args.test_scenarios:
         yrs = calendar(s, len(target[s]), args.traj_start_year)
-        for k in KINDS:
+        for k in methods:
             d = preds[k][s] - target[s]
             for name, (lo, hi) in PERIODS.items():
                 sel = np.ones_like(yrs, bool)
@@ -360,7 +406,7 @@ def main():
               + ", ".join(f"{r} {v:.2f}" for r, v in worst.items()))
 
     np.savez(os.path.join(out, "predictions.npz"),
-             regions=np.array(regions), **{f"{k}__{s}": preds[k][s] for k in KINDS for s in scens},
+             regions=np.array(regions), **{f"{k}__{s}": preds[k][s] for k in methods for s in scens},
              **{f"esm__{s}": target[s] for s in scens},
              **{f"gsat__{s}": ens_mean([m["g"] for m in data[s]]) for s in scens})
 
@@ -376,7 +422,7 @@ def main():
         ax, axd = axs[0, c], axs[1, c]
         ax.plot(yrs, g, color="tab:green", lw=1.2, label="GSAT")
         ax.plot(yrs, target[s][:, ri], color="tab:red", lw=1.3, label="ESM")
-        for k in KINDS:
+        for k in [k for k in methods if k in args.plot_kinds or k in nn_models]:
             ax.plot(yrs, preds[k][s][:, ri], label=k, **STYLE[k])
             axd.plot(yrs, preds[k][s][:, ri] - target[s][:, ri], **STYLE[k])
         axd.axhline(0, color="tab:red", lw=0.8)
