@@ -266,6 +266,9 @@ def main():
     g.add_argument("--nn_clock", action="store_true",
                    help="Add the old DiT's start-dependent inputs (elapsed time, cumulative "
                         "integral, running mean)")
+    g.add_argument("--nn_clock_feats", nargs="+", default=None, choices=["t", "cum", "mean"],
+                   help="Only these clock inputs (implies --nn_clock): t = elapsed years "
+                        "(calendar time), cum = cumulative GSAT integral, mean = running mean")
     g.add_argument("--nn_loso", action="store_true",
                    help="Leave-one-scenario-out table for the nn models too (one fit per "
                         "training scenario and seed: slower)")
@@ -340,13 +343,15 @@ def main():
                                   years=len(target[s]), rmse_region=e[ri],
                                   rmse_mean_regions=e.mean()))
     # ---- sequence models -----------------------------------------------------
+    clock = tuple(args.nn_clock_feats) if args.nn_clock_feats else args.nn_clock
+    clock_txt = ", ".join(clock) if isinstance(clock, tuple) else ("t, cum, mean" if clock else "none")
     nn_kw = dict(hidden=args.nn_hidden, layers=args.nn_layers, steps=args.nn_steps,
-                 lr=args.nn_lr, seeds=args.nn_seeds, clock=args.nn_clock,
+                 lr=args.nn_lr, seeds=args.nn_seeds, clock=clock,
                  threads=args.nn_threads)
     nn_models = {}
     for k in args.nn:
         print(f"[nn] fitting {k} on all training scenarios "
-              f"({'with' if args.nn_clock else 'without'} clock inputs) ...", flush=True)
+              f"(clock inputs: {clock_txt}) ...", flush=True)
         nn_models[k] = NNResponse(kind=k, **nn_kw).fit({s: data[s] for s in train})
         if args.nn_loso:
             for s in train:

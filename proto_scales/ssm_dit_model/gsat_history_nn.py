@@ -12,7 +12,11 @@ Inputs per year (`summary_features`):
     g, 10-yr mean, 10- and 50-yr trends (K per decade), running maximum,
     overshoot depth (max - g)
   with `clock=True` also, as in the old DiT, the start-dependent ones:
-    elapsed years / 100, cumulative integral / 100, running mean.
+    elapsed years / 100 ("t"), cumulative integral / 100 ("cum"), running
+    mean ("mean"); or pass a subset, e.g. clock=("cum",), to ablate them.
+    "t" is calendar time (all trajectories start in 1850) and does not
+    transfer to scenarios with other timing; "cum" and "mean" are properties
+    of the GSAT path.
 
 Training: MSE in K over all regions, members sampled with the same scenario
 balance as the ridge fits (every scenario the same total weight), Adam with
@@ -35,6 +39,9 @@ def _trail(g, w, kern):
     return np.convolve(gp, kern[::-1], mode="valid")
 
 
+CLOCK_FEATS = ("t", "cum", "mean")
+
+
 def summary_features(g, clock=False):
     """[Y] annual GSAT -> [Y, F] causal summaries of the path."""
     def trend(w):
@@ -43,9 +50,11 @@ def summary_features(g, clock=False):
     gmax = np.maximum.accumulate(g)
     cols = [g, _trail(g, 10, np.full(10, 0.1)), trend(10), trend(50), gmax, gmax - g]
     if clock:
+        names = CLOCK_FEATS if clock is True else tuple(clock)
         t = np.arange(len(g), dtype=float)
         cum = np.cumsum(g)
-        cols += [t / 100.0, cum / 100.0, cum / (t + 1.0)]
+        feats = {"t": t / 100.0, "cum": cum / 100.0, "mean": cum / (t + 1.0)}
+        cols += [feats[n] for n in names]
     return np.stack(cols, axis=1)
 
 
