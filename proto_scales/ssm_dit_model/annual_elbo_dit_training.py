@@ -132,6 +132,8 @@ def run_train(
     u_rnn_hidden=32,
     reservoir_tau_range=(2.0, 1000.0),
     z_forced=True,
+    forced_readout_hidden=0,
+    warming_taus=(1000.0,),
     cond_baseline=False,
     baseline_rank=32,
     pr_weight=1.0,
@@ -291,6 +293,7 @@ def run_train(
         pr_emission=pr_emission, pr_emission_hidden=pr_emission_hidden,
         reservoir_k=reservoir_k, u_rnn_hidden=u_rnn_hidden,
         reservoir_tau_range=tuple(reservoir_tau_range), z_forced=z_forced,
+        forced_readout_hidden=forced_readout_hidden, warming_taus=tuple(warming_taus),
     )
     # Frozen pattern scaling, fitted on the training split only.
     W_ps, b_ps, r2_ps = fit_pattern_scaling(tas_n[tr], u_n[tr], ridge=pattern_ridge)
@@ -376,6 +379,10 @@ def run_train(
             print(f"[model] forcing pathway: u-GRU({u_rnn_hidden}) on annual u + "
                   f"{reservoir_k} reservoirs per region, tau {tuple(reservoir_tau_range)} yr; "
                   f"read by both emissions")
+            if forced_readout_hidden:
+                print(f"[model] nonlinear forced readout: MLP({forced_readout_hidden}) on "
+                      f"[u, h_u, reservoirs, GSAT integrators tau {tuple(warming_taus)} yr] "
+                      f"-> tas{' + pr' if pr_emission else ''} (no z; zero-initialised)")
         print(f"[model] transition: decay * z"
               f"{' + B u' if z_forced else ' (no B u: z is the unforced state)'}"
               f"{f' + MLP(z, u) [{trans_hidden}]' if trans_hidden else ''}")

@@ -190,6 +190,8 @@ def run_train(
     u_rnn_hidden=32,
     reservoir_tau_range=(2.0, 1000.0),
     z_forced=True,
+    forced_readout_hidden=0,
+    warming_taus=(1000.0,),
     cond_baseline=False,
     baseline_rank=32,
     pr_weight=1.0,
@@ -344,6 +346,7 @@ def run_train(
         pr_emission=pr_emission, pr_emission_hidden=pr_emission_hidden,
         reservoir_k=reservoir_k, u_rnn_hidden=u_rnn_hidden,
         reservoir_tau_range=tuple(reservoir_tau_range), z_forced=z_forced,
+        forced_readout_hidden=forced_readout_hidden, warming_taus=tuple(warming_taus),
     )
     # Pooled pattern scaling (the shared part; dP(z_cnp) adds the ESM's own).
     tas_tr = np.concatenate([a["tas"] for a in tr_arrays])

@@ -133,6 +133,8 @@ if __name__ == "__main__":
             pr_emission=args.pr_emission, pr_emission_hidden=args.pr_emission_hidden,
             reservoir_k=args.reservoir_k, u_rnn_hidden=args.u_rnn_hidden,
             reservoir_tau_range=tuple(args.reservoir_tau), z_forced=args.z_forced,
+            forced_readout_hidden=args.forced_readout_hidden,
+            warming_taus=tuple(args.warming_taus),
             cond_baseline=args.cond_baseline, baseline_rank=args.baseline_rank,
             pr_weight=args.pr_weight, pr_detach_z=args.pr_detach_z,
             dit_residual=args.dit_residual, rollout_obs_var=args.rollout_obs_var,

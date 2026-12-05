@@ -193,6 +193,10 @@ def build_arg_parser():
     p.add_argument("--reservoir_tau", nargs=2, type=float, default=[2.0, 1000.0],
                    metavar=("LOW", "HIGH"),
                    help="Bounds of the reservoir e-folding times in YEARS (log-spaced init)")
+    p.add_argument("--forced_readout_hidden", type=int, default=0,
+                   help="> 0: add a nonlinear readout MLP(u, h_u, reservoirs, warming integrators) of this width to the tas (and pr) emission; it does not read z. Zero-initialised, so warm-starting from a checkpoint without it starts from the same model. 0 = off (old models)")
+    p.add_argument("--warming_taus", nargs="+", type=float, default=[1000.0],
+                   help="E-folding times (years) of the leaky GSAT integrators the forced readout reads (a long one ~ cumulative warming)")
     p.add_argument("--no_forcing_history", action="store_false", dest="forcing_history",
                    help="Start the forcing pathway in equilibrium at each training window's context start (old behaviour). Default: it reads each window's GSAT history back to the trajectory start, so the reservoirs see the committed response of the past forcing")
     p.add_argument("--hist_trunc_frac", type=float, default=0.2,
@@ -344,6 +348,8 @@ if __name__ == "__main__":
             pr_emission=args.pr_emission,
             reservoir_k=args.reservoir_k, u_rnn_hidden=args.u_rnn_hidden,
             reservoir_tau_range=tuple(args.reservoir_tau), z_forced=args.z_forced,
+            forced_readout_hidden=args.forced_readout_hidden,
+            warming_taus=tuple(args.warming_taus),
             cond_baseline=args.cond_baseline, baseline_rank=args.baseline_rank,
             pr_emission_hidden=args.pr_emission_hidden,
             pr_weight=args.pr_weight, pr_detach_z=args.pr_detach_z,

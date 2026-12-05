@@ -177,6 +177,25 @@ class ForcedAnnualELBO(nn.Module):
                         first year's target) and is a deterministic function
                         of the forcing, so the forced slow response does not
                         have to be read off noisy tas by the encoder.
+    forced_readout_hidden: > 0 adds a nonlinear readout of the forcing
+                        pathway alone, MLP(u, h_u, s, w) -> tas (and pr),
+                        added to the emission. The default emission is
+                        linear in [z, h_u, s]; GSAT-history fits showed that
+                        the slow SOO response needs a NONLINEAR function of
+                        accumulated warming (a causal Transformer with the
+                        cumulative GSAT integral fits held-out SSP126, the
+                        same filters with a linear readout do not). It
+                        does not read z, so the forced response stays
+                        deterministic and z the unforced state. Last layer
+                        zero-initialised: at init (or warm-started from a
+                        checkpoint without it) the model is unchanged.
+    warming_taus      : with the readout, w = leaky integrators of u itself
+                        with these fixed e-folding times (years), started in
+                        equilibrium like the reservoirs: over a few
+                        centuries a 1000-yr one is ~ the cumulative integral
+                        / 1000, but bounded and consistent with truncated
+                        histories (padded with the first value), which a
+                        raw cumulative sum is not.
     z_forced          : keep B u_t in the transition (the filter-bank z).
                         With reservoirs, off is the intended setting: z is
                         then the unforced state (damped modes, mean rollout
@@ -205,6 +224,8 @@ class ForcedAnnualELBO(nn.Module):
         u_rnn_hidden=32,
         reservoir_tau_range=(2.0, 1000.0),
         z_forced=True,
+        forced_readout_hidden=0,
+        warming_taus=(1000.0,),
     ):
         super().__init__()
         lo, hi = decay_efold_range
@@ -269,6 +290,26 @@ class ForcedAnnualELBO(nn.Module):
             feat_dim = u_rnn_hidden + y_dim * self.reservoir_k
         self.feat_dim = feat_dim
         emit_in = z_dim + feat_dim
+
+        # Optional nonlinear readout of the forcing pathway (+ warming integrators).
+        self.forced_readout_hidden = int(forced_readout_hidden)
+        self.forced_readout = None
+        self.n_warm = 0
+        if self.forced_readout_hidden > 0:
+            if self.reservoir_k == 0:
+                raise ValueError("forced_readout_hidden needs the forcing pathway (reservoir_k > 0)")
+            taus = torch.as_tensor(tuple(warming_taus), dtype=torch.float32).reshape(-1)
+            if taus.numel() == 0 or bool((taus <= 0).any()):
+                raise ValueError("warming_taus must be > 0 years")
+            self.register_buffer("warming_taus", taus)
+            self.n_warm = int(taus.numel()) * u_dim
+            n_out = y_dim * (2 if pr_emission else 1)
+            self.forced_readout = nn.Sequential(
+                nn.Linear(u_dim + feat_dim + self.n_warm, self.forced_readout_hidden), nn.SiLU(),
+                nn.Linear(self.forced_readout_hidden, self.forced_readout_hidden), nn.SiLU(),
+                nn.Linear(self.forced_readout_hidden, n_out))
+            nn.init.zeros_(self.forced_readout[-1].weight)
+            nn.init.zeros_(self.forced_readout[-1].bias)
 
         # Emission: frozen pattern scaling from u + learned residual from z.
         self.register_buffer("ps_weight", torch.zeros(y_dim, u_dim))
@@ -342,6 +383,10 @@ class ForcedAnnualELBO(nn.Module):
         a prefix padded with its first value is the same as a shorter one.
         Starting the GRU from 0 instead would put its warm-up transient into
         the targets, and the slowest reservoirs would carry it for centuries.
+
+        With `forced_readout_hidden`, the warming integrators w (leaky
+        integrals of u, same equilibrium start) are appended: [h_u, s, w].
+        The linear emission reads only the first `feat_dim` channels.
         """
         if self.reservoir_k == 0:
             return None
@@ -355,7 +400,12 @@ class ForcedAnnualELBO(nn.Module):
         target = self.res_target(h)                                 # [B, Y, R*K]
         s0 = self.res_target(h_eq[0])                               # [B, R*K]
         s_all = self._reservoir_scan(target, s0)
-        return torch.cat([h, s_all], dim=-1)[:, Y - Y_out:]
+        parts = [h, s_all]
+        if self.forced_readout is not None:
+            inv = (1.0 / self.warming_taus).to(u_ann).repeat_interleave(self.u_dim)
+            uu = u_ann.repeat(1, 1, self.warming_taus.numel())        # [B, Y, n_warm]
+            parts.append(self._ema_scan(uu, uu[:, 0], inv.reshape(1, -1)))
+        return torch.cat(parts, dim=-1)[:, Y - Y_out:]
 
     def _reservoir_scan(self, target, s0):
         """
@@ -366,8 +416,13 @@ class ForcedAnnualELBO(nn.Module):
         once the forcing history spans centuries). d^l = exp(-l / tau) is
         evaluated directly, so it is stable for any length.
         """
+        M = target.shape[-1]
+        return self._ema_scan(target, s0, torch.exp(-self._res_log_tau()).reshape(1, M))
+
+    @staticmethod
+    def _ema_scan(target, s0, inv_tau):
+        """The scan of `_reservoir_scan` for given 1/tau [1, M] (1/yr)."""
         B, Y, M = target.shape
-        inv_tau = torch.exp(-self._res_log_tau()).reshape(1, M)     # [1, M] (1/yr)
         lags = torch.arange(Y, device=target.device, dtype=target.dtype).unsqueeze(1)
         decay = torch.exp(-lags * inv_tau)                          # [Y, M] = d^l
         alpha = 1.0 - torch.exp(-inv_tau)                           # [1, M]
@@ -384,11 +439,22 @@ class ForcedAnnualELBO(nn.Module):
         if f is None:
             raise ValueError("this latent process has reservoirs: pass the forcing "
                              "features (`forcing_features`) aligned with z")
-        return torch.cat([z, f], dim=-1)
+        return torch.cat([z, f[..., :self.feat_dim]], dim=-1)
+
+    def forced_nonlinear(self, u, f, pr=False):
+        """The nonlinear forced readout's tas (or pr) part, [..., y_dim]; 0 without it."""
+        if self.forced_readout is None:
+            return 0.0
+        if f is None or f.shape[-1] != self.feat_dim + self.n_warm:
+            raise ValueError("forced readout: pass the forcing features (`forcing_features`), "
+                             "aligned with z")
+        out = self.forced_readout(torch.cat([u, f], dim=-1))
+        return out[..., self.y_dim:] if pr else out[..., :self.y_dim]
 
     def emit_mean(self, z, u, f=None):
         """Annual tas mean, [..., y_dim], from z, annual u and forcing features f."""
-        return self.pattern_scaling(u) + self.emit_res(self._emit_in(z, f))
+        return (self.pattern_scaling(u) + self.emit_res(self._emit_in(z, f))
+                + self.forced_nonlinear(u, f))
 
     @torch.no_grad()
     def set_pr_pattern_scaling(self, W, b):
@@ -400,7 +466,8 @@ class ForcedAnnualELBO(nn.Module):
 
     def emit_mean_pr(self, z, u, f=None):
         """Annual pr mean, [..., y_dim], from z, annual u, features f (pr head only)."""
-        return u @ self.ps_pr_weight.T + self.ps_pr_bias + self.emit_res_pr(self._emit_in(z, f))
+        return (u @ self.ps_pr_weight.T + self.ps_pr_bias + self.emit_res_pr(self._emit_in(z, f))
+                + self.forced_nonlinear(u, f, pr=True))
 
     def emit_mean_field(self, z, u, f=None):
         """
@@ -1079,7 +1146,7 @@ _SSM_KEYS = ("z_dim", "rnn_hidden", "trans_hidden", "decay_efold_range",
              "gated_decay", "gate_hidden", "monthly_encoder", "enc_window_years",
              "encoder_reads_pr", "emission_hidden", "pr_emission",
              "pr_emission_hidden", "reservoir_k", "u_rnn_hidden",
-             "reservoir_tau_range", "z_forced")
+             "reservoir_tau_range", "z_forced", "forced_readout_hidden", "warming_taus")
 
 
 def load_matching(module, state_dict, tag="warm start"):
@@ -1125,7 +1192,7 @@ def build_model(y_dim, u_dim, device="cpu", ssm_weights=None, **kwargs):
     full-model checkpoint works too).
     """
     ssm_kw = {k: kwargs.pop(k) for k in _SSM_KEYS if k in kwargs}
-    for k in ("decay_efold_range", "reservoir_tau_range"):
+    for k in ("decay_efold_range", "reservoir_tau_range", "warming_taus"):
         if k in ssm_kw:
             ssm_kw[k] = tuple(ssm_kw[k])
     ssm = ForcedAnnualELBO(y_dim=y_dim, u_dim=u_dim, **ssm_kw)
@@ -1156,6 +1223,7 @@ _CFG_MAP = {
     "pr_detach_z": "pr_detach_z",
     "enc_context_len": "enc_context_len", "rollout_obs_var": "rollout_obs_var",
     "reservoir_tau": "reservoir_tau_range", "baseline_rank": "baseline_rank",
+    "forced_readout_hidden": "forced_readout_hidden", "warming_taus": "warming_taus",
 }
 
 
@@ -1213,6 +1281,11 @@ def ssm_kwargs_from_state_dict(state_dict, y_dim, u_dim):
         kw["reservoir_k"] = int(state_dict[_PFX + "res_logit_tau"].shape[1])
     else:
         kw["reservoir_k"] = 0
+    if _PFX + "forced_readout.0.weight" in state_dict:
+        kw["forced_readout_hidden"] = int(state_dict[_PFX + "forced_readout.0.weight"].shape[0])
+        kw["warming_taus"] = tuple(float(t) for t in state_dict[_PFX + "warming_taus"])
+    else:
+        kw["forced_readout_hidden"] = 0
     kw["z_dim"] = int(state_dict[_PFX + "log_process_var"].shape[0])
     kw["rnn_hidden"] = int(state_dict[_PFX + "gru.weight_hh_l0"].shape[1])
     return kw

@@ -161,3 +161,30 @@ def test_dataset_cnp_context_from_other_run():
     same = MultiESMWindowDataset(arrays, context_len=ENC, horizon=FUT, cnp_context="same")
     it = same[0]
     assert np.array_equal(it["cnp_tas"], it["tas_c"]) and it["cnp_sm"] == it["sm"]
+
+
+@pytest.mark.parametrize("mode", ["full", "ssm_only"])
+def test_forced_readout_identity_and_gradients(mode):
+    """The nonlinear forced readout works in the multi-ESM model too: zero at
+    init (same output as without it), and every one of its parameters gets a
+    gradient (DDP needs that)."""
+    torch.manual_seed(0)
+    base = build_model(R, U, **KW, **CNP).eval()
+    kw = dict(KW, **CNP, forced_readout_hidden=8, warming_taus=(100.0, 1000.0))
+    m = build_model(R, U, **kw).eval()
+    m.load_state_dict(base.state_dict(), strict=False)
+    ssm_b, ssm_m = base.ssm_encoder.ssm, m.ssm_encoder.ssm
+    u, z = torch.randn(B, 20, U), torch.randn(B, 20, KW["z_dim"])
+    c = torch.randn(B, CNP["z_cnp_dim"])
+    with ssm_b.esm_condition(c, c), ssm_m.esm_condition(c, c):
+        assert torch.allclose(ssm_b.emit_mean_field(z, u, ssm_b.forcing_features(u)),
+                              ssm_m.emit_mean_field(z, u, ssm_m.forcing_features(u)), atol=1e-6)
+    if mode == "ssm_only":
+        kw["ssm_only"] = True
+    m = build_model(R, U, **kw).train()
+    tc, pc, uc, tf, pf, uf = _data()
+    loss = m.loss(tc, pc, uc, tf, pf, uf, block_idx=[0, 1],
+                  cnp_ctx=(tc, pc, uc, torch.tensor([0, 5])))
+    loss.backward()
+    ro = {k: p for k, p in m.named_parameters() if "forced_readout" in k}
+    assert ro and all(p.grad is not None for p in ro.values())

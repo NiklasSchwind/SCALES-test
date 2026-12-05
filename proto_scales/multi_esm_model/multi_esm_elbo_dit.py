@@ -203,13 +203,15 @@ class MultiESMForcedAnnualELBO(ForcedAnnualELBO):
     def emit_mean(self, z, u, f=None):
         c = self._cond_for(z)
         e = self._film(self.film, c, self._emit_in(z, f))
-        return self.pattern_scaling(u) + self._ps_delta(self.ps_delta, c, u) + self.emit_res(e)
+        return (self.pattern_scaling(u) + self._ps_delta(self.ps_delta, c, u) + self.emit_res(e)
+                + self.forced_nonlinear(u, f))
 
     def emit_mean_pr(self, z, u, f=None):
         c = self._cond_for(z, pr=True)
         e = self._film(self.film_pr, c, self._emit_in(z, f))
         return (u @ self.ps_pr_weight.T + self.ps_pr_bias
-                + self._ps_delta(self.ps_pr_delta, c, u) + self.emit_res_pr(e))
+                + self._ps_delta(self.ps_pr_delta, c, u) + self.emit_res_pr(e)
+                + self.forced_nonlinear(u, f, pr=True))
 
     # -----------------------
     # CNP
@@ -440,7 +442,7 @@ def build_model(y_dim, u_dim, device="cpu", ssm_weights=None, **kwargs):
     identity init).
     """
     ssm_kw = {k: kwargs.pop(k) for k in MULTI_SSM_KEYS if k in kwargs}
-    for k in ("decay_efold_range", "reservoir_tau_range"):
+    for k in ("decay_efold_range", "reservoir_tau_range", "warming_taus"):
         if k in ssm_kw:
             ssm_kw[k] = tuple(ssm_kw[k])
     ssm = MultiESMForcedAnnualELBO(y_dim=y_dim, u_dim=u_dim, **ssm_kw)
