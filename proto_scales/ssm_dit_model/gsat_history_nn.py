@@ -21,6 +21,7 @@ forcing, different noise: this stops fitting noise, it does not tune for
 scenario generalisation). Several seeds; predictions are averaged over them.
 """
 
+import os
 import time
 
 import numpy as np
@@ -92,10 +93,15 @@ class NNResponse:
     """
 
     def __init__(self, kind="gru", hidden=64, layers=2, steps=1500, lr=3e-3,
-                 batch=32, seeds=3, clock=False, val_every=50, threads=None, verbose=True):
+                 batch=32, seeds=3, clock=False, val_every=50, threads=None, verbose=True,
+                 log_every=100):
         self.kind, self.hidden, self.layers = kind, hidden, layers
         self.steps, self.lr, self.batch, self.seeds = steps, lr, batch, seeds
         self.clock, self.val_every, self.verbose = clock, val_every, verbose
+        self.log_every = log_every
+        # On a Slurm node torch defaults to all cores of the node, not the job's
+        # allocation: oversubscription can slow it down many times.
+        threads = threads or os.environ.get("SLURM_CPUS_PER_TASK")
         if threads:
             torch.set_num_threads(int(threads))
         self.models = []
@@ -127,6 +133,13 @@ class NNResponse:
         Xt, Tt, Mt = tensors(tr)
         Xv, Tv, Mv = tensors(va) if va else (None, None, None)
         p = torch.as_tensor(np.asarray(w) / np.sum(w), dtype=torch.double)
+        if self.verbose:
+            lens = sorted({len(m["g"]) for m in tr + va})
+            print(f"[nn] {self.kind}: {len(scens)} scenarios, {len(tr)} train / {len(va)} "
+                  f"held-out members, {Xt.shape[-1]} inputs -> {Tt.shape[-1]} regions, "
+                  f"padded to {Y} yr (lengths {lens[0]}-{lens[-1]}), batch {self.batch}, "
+                  f"{self.steps} steps x {self.seeds} seeds, {torch.get_num_threads()} "
+                  f"torch threads", flush=True)
 
         def loss_fn(net, X, T, M):
             r2 = ((net(X) - T) ** 2).mean(-1)
@@ -140,7 +153,7 @@ class NNResponse:
             net = SeqNet(Xt.shape[-1], Tt.shape[-1], self.kind, self.hidden, self.layers)
             opt = torch.optim.AdamW(net.parameters(), lr=self.lr, weight_decay=1e-4)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, self.steps)
-            best, best_state = float("inf"), None
+            best, best_state, run, v = float("inf"), None, [], float("nan")
             for step in range(1, self.steps + 1):
                 idx = torch.multinomial(p, self.batch, replacement=True, generator=g)
                 loss = loss_fn(net, Xt[idx], Tt[idx], Mt[idx])
@@ -149,18 +162,29 @@ class NNResponse:
                 nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 opt.step()
                 sched.step()
+                run.append(loss.item())
                 if Xv is not None and (step % self.val_every == 0 or step == self.steps):
                     with torch.no_grad():
                         v = float(loss_fn(net, Xv, Tv, Mv))
                     if v < best:
                         best = v
                         best_state = {k: x.clone() for k, x in net.state_dict().items()}
+                if self.verbose and self.log_every and (step % self.log_every == 0 or step == 1):
+                    el = time.time() - t0
+                    left = el / step * (self.steps - step + (self.seeds - seed - 1) * self.steps)
+                    print(f"[nn] {self.kind} seed {seed + 1}/{self.seeds} step {step}/"
+                          f"{self.steps}: train RMSE {np.sqrt(np.mean(run)):.3f} K, held-out "
+                          f"{'-' if np.isnan(v) else f'{np.sqrt(v):.3f}'} K (best "
+                          f"{'-' if np.isinf(best) else f'{np.sqrt(best):.3f}'}) | {el / step:.2f} "
+                          f"s/step, {el / 60:.1f} min, ~{left / 60:.0f} min left for {self.kind}",
+                          flush=True)
+                    run = []
             if best_state is not None:
                 net.load_state_dict(best_state)
             net.eval()
             self.models.append(net)
             if self.verbose:
-                print(f"[nn] {self.kind} seed {seed}: best held-out-member RMSE "
+                print(f"[nn] {self.kind} seed {seed + 1}/{self.seeds}: best held-out-member RMSE "
                       f"{np.sqrt(best):.3f} K ({time.time() - t0:.0f} s)", flush=True)
         return self
 

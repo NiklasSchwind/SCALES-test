@@ -68,6 +68,7 @@ Output (in --out, default <run_dir>/linear_response or ./linear_response):
 
 import argparse
 import os
+import time
 import pickle
 
 import matplotlib
@@ -349,7 +350,8 @@ def main():
         nn_models[k] = NNResponse(kind=k, **nn_kw).fit({s: data[s] for s in train})
         if args.nn_loso:
             for s in train:
-                print(f"[nn] {k} leave out {s} ...", flush=True)
+                print(f"[nn] {k} leave out {s} ({train.index(s) + 1}/{len(train)}) ...",
+                      flush=True)
                 m = NNResponse(kind=k, verbose=False, **nn_kw).fit(
                     {o: data[o] for o in train if o != s})
                 e = rmse(m.predict(data[s]), target[s])
@@ -368,7 +370,9 @@ def main():
     fits = {k: fit(list(stats[k].values()), lam[k]) for k in KINDS}
     preds = {k: {s: predict(fits[k], k, s) for s in scens} for k in KINDS}
     for k, m in nn_models.items():
+        t0 = time.time()
         preds[k] = {s: m.predict(data[s]) for s in scens}
+        print(f"[nn] {k}: predicted {len(scens)} scenarios ({time.time() - t0:.0f} s)", flush=True)
     methods = list(KINDS) + list(nn_models)
     rows = []
     for s in args.test_scenarios:
