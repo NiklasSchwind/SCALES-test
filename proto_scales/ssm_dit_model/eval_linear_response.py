@@ -76,6 +76,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import torch
 from scipy.signal import lfilter
 
 from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
@@ -92,7 +93,9 @@ STYLE = {"pattern": dict(color="grey", lw=1.2),
          "path+clock": dict(color="black", lw=1.2, ls=":"),
          "gru": dict(color="tab:cyan", lw=1.6),
          "transformer": dict(color="tab:olive", lw=1.6),
-         "mlp": dict(color="tab:pink", lw=1.6)}
+         "mlp": dict(color="tab:pink", lw=1.6),
+         "ssm": dict(color="tab:purple", lw=1.8),
+         "ssm_z0": dict(color="tab:purple", lw=1.2, ls="--")}
 NN_KINDS = ("gru", "transformer", "mlp")
 
 
@@ -222,6 +225,60 @@ def drop_nonfinite(data, regions):
     return data
 
 
+@torch.no_grad()
+def ssm_forced(args, data, scens, regions, ri):
+    """
+    Load the --ssm_run model; for every member compute, from its own GSAT
+    (normalised with the run's u scaler, pathway started in 1850 in
+    equilibrium, as in training with the forcing history):
+      m["ssm_f"]  [Y, 1 + feat] = [u, h_u, s], the forcing features the
+                  emission reads (for --nn_feats ssm);
+    and return the ensemble-mean forced response in K per scenario:
+      ssm     mean over --ssm_samples free-running z (process noise, z0 = 0),
+              i.e. the SSM's own ensemble mean without a context;
+      ssm_z0  z = 0 throughout. With a nonlinear emission the two differ
+              (E[f(z)] != f(E[z])); the gap shows how much the readout leans on z.
+    """
+    from proto_scales.ssm_dit_model.annual_elbo_dit import load_elbo_dit_annual
+    ck = args.ssm_checkpoint
+    ck = int(ck) if ck not in (None, "model_out", "latest") else ck
+    model, tas_sc, _, u_sc = load_elbo_dit_annual(args.ssm_run, len(regions), 1, device="cpu",
+                                                  checkpoint=ck)
+    ssm = model.ssm_encoder.ssm
+    if ssm.reservoir_k == 0:
+        raise SystemExit("--ssm_run model has no forcing pathway (reservoir_k = 0)")
+    print(f"[ssm] {args.ssm_run}: emission "
+          f"{'linear' if isinstance(ssm.emit_res, torch.nn.Linear) else 'MLP'} over [z, h_u, s], "
+          f"z_dim {ssm.z_dim}, {ssm.reservoir_k} reservoirs per region"
+          f"{', forced readout ' + str(ssm.forced_readout_hidden) if ssm.forced_readout is not None else ''}")
+    taus = ssm.reservoir_efolding_years()
+    print(f"[ssm] reservoir e-folding times (yr), {args.region}: "
+          + ", ".join(f"{t:.0f}" for t in sorted(taus[ri].tolist()))
+          + f" | max over regions {taus.max():.0f}, median of each region's slowest "
+          f"{taus.max(1).values.median():.0f}", flush=True)
+    um, us = float(np.ravel(u_sc.mean_)[0]), float(np.ravel(u_sc.std_)[0])
+    tm = np.asarray(tas_sc.mean_).reshape(-1)
+    ts = np.asarray(tas_sc.std_).reshape(-1)
+    if tm.size != len(regions):
+        raise SystemExit(f"--ssm_run has {tm.size} regions, the data {len(regions)}")
+    S = args.ssm_samples
+    out = {"ssm": {}, "ssm_z0": {}}
+    for s in scens:
+        free, zero = [], []
+        for m in data[s]:
+            u = torch.tensor((m["g"] - um) / us, dtype=torch.float32).reshape(1, -1, 1)
+            f = ssm.forcing_features(u)                                   # [1, Y, F]
+            m["ssm_f"] = torch.cat([u, f], -1)[0].numpy()
+            Y = u.shape[1]
+            z = ssm.roll_forward(torch.zeros(S, ssm.z_dim), u.expand(S, Y, 1), stochastic=True)
+            free.append(ssm.emit_mean(z, u.expand(S, Y, 1), f.expand(S, Y, -1)).mean(0).numpy())
+            zero.append(ssm.emit_mean(torch.zeros(1, Y, ssm.z_dim), u, f)[0].numpy())
+        out["ssm"][s] = ens_mean(free) * ts + tm
+        out["ssm_z0"][s] = ens_mean(zero) * ts + tm
+        print(f"[ssm] {s}: forced response of {len(data[s])} members", flush=True)
+    return out
+
+
 def calendar(scen, Y, start):
     """Calendar years for SSPs (historical start), years since start otherwise."""
     return start + np.arange(Y) if scen.startswith("ssp") else np.arange(Y)
@@ -259,11 +316,21 @@ def main():
     g = p.add_argument_group("sequence models on the GSAT trajectory (CPU is enough)")
     g.add_argument("--nn", nargs="*", default=[], choices=list(NN_KINDS),
                    help="Also fit these, e.g. --nn gru transformer")
-    g.add_argument("--nn_feats", default="auto", choices=["auto", "summary", "filters"],
+    g.add_argument("--nn_feats", default="auto", choices=["auto", "summary", "filters", "ssm"],
                    help="Per-year inputs: summary = path summaries (g, means, trends, max, "
                         "overshoot); filters = the prefilter features (g, g^2 and their --taus "
                         "filters), i.e. what the SSM's reservoirs provide. auto: filters for mlp, "
-                        "summary for gru/transformer")
+                        "summary for gru/transformer; ssm = the --ssm_run model's own forcing "
+                        "features [u, h_u, reservoirs], fixed (needs --ssm_run)")
+    g = p.add_argument_group("a trained SSM (annual_elbo_dit run) in the comparison")
+    g.add_argument("--ssm_run", default=None,
+                   help="Run directory (model_out or checkpoints/, y/u scalers, config.txt). Adds "
+                        "its forced response from 1850 as 'ssm' (mean over --ssm_samples "
+                        "free-running z) and 'ssm_z0' (z = 0), prints its reservoir timescales "
+                        "for --region, and enables --nn_feats ssm")
+    g.add_argument("--ssm_checkpoint", default=None,
+                   help="Epoch number or model_out (default: latest epoch, else model_out)")
+    g.add_argument("--ssm_samples", type=int, default=32)
     g.add_argument("--nn_seeds", type=int, default=3)
     g.add_argument("--nn_steps", type=int, default=1500)
     g.add_argument("--nn_hidden", type=int, default=64)
@@ -319,6 +386,9 @@ def main():
               f"{min(len(m['g']) for m in data[s])}-{max(len(m['g']) for m in data[s])} yr",
               flush=True)
     taus = np.asarray(args.taus)
+    ssm_preds = ssm_forced(args, data, scens, regions, ri) if args.ssm_run else {}
+    if args.nn_feats == "ssm" and not args.ssm_run:
+        raise SystemExit("--nn_feats ssm needs --ssm_run")
 
     X = {k: {s: [features(m["g"], taus, k) for m in data[s]] for s in scens} for k in KINDS}
     T = {s: [m["tas"] for m in data[s]] for s in scens}
@@ -384,7 +454,8 @@ def main():
         t0 = time.time()
         preds[k] = {s: m.predict(data[s]) for s in scens}
         print(f"[nn] {k}: predicted {len(scens)} scenarios ({time.time() - t0:.0f} s)", flush=True)
-    methods = list(KINDS) + list(nn_models)
+    preds.update(ssm_preds)
+    methods = list(KINDS) + list(nn_models) + list(ssm_preds)
     rows = []
     for s in args.test_scenarios:
         yrs = calendar(s, len(target[s]), args.traj_start_year)
@@ -437,7 +508,8 @@ def main():
         ax, axd = axs[0, c], axs[1, c]
         ax.plot(yrs, g, color="tab:green", lw=1.2, label="GSAT")
         ax.plot(yrs, target[s][:, ri], color="tab:red", lw=1.3, label="ESM")
-        for k in [k for k in methods if k in args.plot_kinds or k in nn_models]:
+        for k in [k for k in methods
+                  if k in args.plot_kinds or k in nn_models or k in ssm_preds]:
             ax.plot(yrs, preds[k][s][:, ri], label=k, **STYLE[k])
             axd.plot(yrs, preds[k][s][:, ri] - target[s][:, ri], **STYLE[k])
         axd.axhline(0, color="tab:red", lw=0.8)

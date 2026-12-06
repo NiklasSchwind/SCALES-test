@@ -162,6 +162,11 @@ class NNResponse:
     def _feats(self, m):
         if self.feats == "filters":
             return filter_features(m["g"], self.taus, self.clock)
+        if self.feats == "ssm":                 # a trained SSM's [u, h_u, s] (see eval_linear_response)
+            x = m["ssm_f"]
+            if self.clock:
+                x = np.concatenate([x, summary_features(m["g"], self.clock)[:, 6:]], axis=1)
+            return x
         return summary_features(m["g"], self.clock)
 
     def fit(self, data):
