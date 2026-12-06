@@ -52,6 +52,7 @@ Run on the cluster from the repo root, e.g.
         --test_scenarios ssp126 --region SOO
 
 `--run_dir` takes the training scenarios from its train_scenarios.txt
+(`--ssm_run`, which also loads that run's model, implies it)
 (otherwise `--train_scenarios`, default the training script's list).
 
 Output (in --out, default <run_dir>/linear_response or ./linear_response):
@@ -347,6 +348,9 @@ def main():
                         "training scenario and seed: slower)")
     g.add_argument("--nn_threads", type=int, default=None, help="torch CPU threads")
     args = p.parse_args()
+    if args.run_dir is None and args.ssm_run is not None:
+        args.run_dir = args.ssm_run          # usually the same run: its scenarios and out dir
+        print(f"[setup] --run_dir defaults to --ssm_run {args.ssm_run}", flush=True)
 
     if args.train_scenarios is not None:
         train = args.train_scenarios
