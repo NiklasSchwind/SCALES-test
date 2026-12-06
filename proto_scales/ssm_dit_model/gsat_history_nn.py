@@ -18,6 +18,15 @@ Inputs per year (`summary_features`):
     transfer to scenarios with other timing; "cum" and "mean" are properties
     of the GSAT path.
 
+A third kind, "mlp", is NOT a sequence model: a pointwise MLP on per-year
+features, by default `filter_features` (g, g^2 and their exponential
+filters, 1-1000 yr, started in equilibrium). That is the structure of the
+SSM with the nonlinear forced readout: linear filters (reservoirs) of
+nonlinear functions of GSAT, read out nonlinearly, plus optionally the
+cumulative integral (clock=("cum",)). If it matches the Transformer with
+"cum", the SSM's readout is enough; if not, the Transformer needs its
+sequence flexibility.
+
 Training: MSE in K over all regions, members sampled with the same scenario
 balance as the ridge fits (every scenario the same total weight), Adam with
 cosine decay, early stopping on one held-out member per scenario (same
@@ -29,6 +38,7 @@ import os
 import time
 
 import numpy as np
+from scipy.signal import lfilter
 import torch
 import torch.nn as nn
 
@@ -58,6 +68,29 @@ def summary_features(g, clock=False):
     return np.stack(cols, axis=1)
 
 
+DEFAULT_TAUS = tuple(np.logspace(0, 3, 13))
+
+
+def ema_bank(x, taus):
+    """[Y] -> [Y, K]: exponential filters of x, started in equilibrium with x[0]
+    (same as `eval_linear_response.filter_bank` without the raw column)."""
+    cols = []
+    for tau in taus:
+        a = 1.0 - np.exp(-1.0 / tau)
+        m, _ = lfilter([a], [1.0, -(1.0 - a)], x, zi=[(1.0 - a) * x[0]])
+        cols.append(m)
+    return np.stack(cols, axis=1)
+
+
+def filter_features(g, taus=DEFAULT_TAUS, clock=False):
+    """[Y] GSAT -> [Y, F]: g, filters of g, g^2, filters of g^2 (the `prefilter`
+    features of the ridge study), plus the clock inputs as in `summary_features`."""
+    cols = [g[:, None], ema_bank(g, taus), (g ** 2)[:, None], ema_bank(g ** 2, taus)]
+    if clock:
+        cols.append(summary_features(g, clock)[:, 6:])
+    return np.concatenate(cols, axis=1)
+
+
 class SeqNet(nn.Module):
     """Causal GRU or Transformer encoder + linear head (with a skip from the
     input features). The Transformer has no positional encoding: only the
@@ -69,6 +102,11 @@ class SeqNet(nn.Module):
         self.inp = nn.Linear(n_feat, hidden)
         if kind == "gru":
             self.enc = nn.GRU(hidden, hidden, num_layers=layers, batch_first=True)
+        elif kind == "mlp":                  # pointwise: no information across years
+            mods = []
+            for _ in range(layers):
+                mods += [nn.SiLU(), nn.Linear(hidden, hidden)]
+            self.enc = nn.Sequential(*mods, nn.SiLU())
         elif kind == "transformer":
             layer = nn.TransformerEncoderLayer(hidden, heads, 2 * hidden, dropout=0.0,
                                                batch_first=True, norm_first=True)
@@ -81,6 +119,8 @@ class SeqNet(nn.Module):
         h = self.inp(x)
         if self.kind == "gru":
             h, _ = self.enc(h)
+        elif self.kind == "mlp":
+            h = self.enc(h)
         else:
             Y = x.shape[1]
             mask = torch.triu(torch.full((Y, Y), float("-inf"), device=x.device), 1)
@@ -103,11 +143,15 @@ class NNResponse:
 
     def __init__(self, kind="gru", hidden=64, layers=2, steps=1500, lr=3e-3,
                  batch=32, seeds=3, clock=False, val_every=50, threads=None, verbose=True,
-                 log_every=100):
+                 log_every=100, feats="auto", taus=DEFAULT_TAUS):
         self.kind, self.hidden, self.layers = kind, hidden, layers
         self.steps, self.lr, self.batch, self.seeds = steps, lr, batch, seeds
         self.clock, self.val_every, self.verbose = clock, val_every, verbose
         self.log_every = log_every
+        # "summary" (path summaries) or "filters" (prefilter features); auto:
+        # filters for the pointwise MLP, which has no other memory.
+        self.feats = ("filters" if kind == "mlp" else "summary") if feats == "auto" else feats
+        self.taus = tuple(taus)
         # On a Slurm node torch defaults to all cores of the node, not the job's
         # allocation: oversubscription can slow it down many times.
         threads = threads or os.environ.get("SLURM_CPUS_PER_TASK")
@@ -116,6 +160,8 @@ class NNResponse:
         self.models = []
 
     def _feats(self, m):
+        if self.feats == "filters":
+            return filter_features(m["g"], self.taus, self.clock)
         return summary_features(m["g"], self.clock)
 
     def fit(self, data):
@@ -144,7 +190,7 @@ class NNResponse:
         p = torch.as_tensor(np.asarray(w) / np.sum(w), dtype=torch.double)
         if self.verbose:
             lens = sorted({len(m["g"]) for m in tr + va})
-            print(f"[nn] {self.kind}: {len(scens)} scenarios, {len(tr)} train / {len(va)} "
+            print(f"[nn] {self.kind} on {self.feats} features: {len(scens)} scenarios, {len(tr)} train / {len(va)} "
                   f"held-out members, {Xt.shape[-1]} inputs -> {Tt.shape[-1]} regions, "
                   f"padded to {Y} yr (lengths {lens[0]}-{lens[-1]}), batch {self.batch}, "
                   f"{self.steps} steps x {self.seeds} seeds, {torch.get_num_threads()} "

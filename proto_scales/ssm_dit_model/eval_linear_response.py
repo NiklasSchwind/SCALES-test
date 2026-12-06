@@ -91,8 +91,9 @@ STYLE = {"pattern": dict(color="grey", lw=1.2),
          "path": dict(color="tab:brown", lw=1.5),
          "path+clock": dict(color="black", lw=1.2, ls=":"),
          "gru": dict(color="tab:cyan", lw=1.6),
-         "transformer": dict(color="tab:olive", lw=1.6)}
-NN_KINDS = ("gru", "transformer")
+         "transformer": dict(color="tab:olive", lw=1.6),
+         "mlp": dict(color="tab:pink", lw=1.6)}
+NN_KINDS = ("gru", "transformer", "mlp")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -258,6 +259,11 @@ def main():
     g = p.add_argument_group("sequence models on the GSAT trajectory (CPU is enough)")
     g.add_argument("--nn", nargs="*", default=[], choices=list(NN_KINDS),
                    help="Also fit these, e.g. --nn gru transformer")
+    g.add_argument("--nn_feats", default="auto", choices=["auto", "summary", "filters"],
+                   help="Per-year inputs: summary = path summaries (g, means, trends, max, "
+                        "overshoot); filters = the prefilter features (g, g^2 and their --taus "
+                        "filters), i.e. what the SSM's reservoirs provide. auto: filters for mlp, "
+                        "summary for gru/transformer")
     g.add_argument("--nn_seeds", type=int, default=3)
     g.add_argument("--nn_steps", type=int, default=1500)
     g.add_argument("--nn_hidden", type=int, default=64)
@@ -347,7 +353,7 @@ def main():
     clock_txt = ", ".join(clock) if isinstance(clock, tuple) else ("t, cum, mean" if clock else "none")
     nn_kw = dict(hidden=args.nn_hidden, layers=args.nn_layers, steps=args.nn_steps,
                  lr=args.nn_lr, seeds=args.nn_seeds, clock=clock,
-                 threads=args.nn_threads)
+                 threads=args.nn_threads, feats=args.nn_feats, taus=tuple(args.taus))
     nn_models = {}
     for k in args.nn:
         print(f"[nn] fitting {k} on all training scenarios "
