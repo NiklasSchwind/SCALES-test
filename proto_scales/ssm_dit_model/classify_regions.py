@@ -26,12 +26,15 @@ Classes (threshold --thr, default 0.1 K):
   ssm       the SSM misses it, but the judged GSAT-history model gets it
             held out: GSAT carries the information, the SSM does not use it
             (SOO before the forced readout)
-  coverage  held out the judged model misses it, but in-sample one model fits
-            ALL scenarios within thr: a scenario like the test one in
-            training would fix it
-  ceiling   even in-sample no single model fits all scenarios within thr:
-            GSAT history cannot tell the scenarios apart there (BOB); only
-            another forcing input could help
+  coverage  held out the judged model misses it, but in-sample it fits the
+            test scenario AND still fits every training scenario it fitted in
+            the held-out run: a scenario like the test one in training fixes it
+  ceiling   in-sample it either still misses the test scenario, or fitting it
+            breaks a scenario that the held-out run fitted (BOB: ssp126 in,
+            ssp534-over 0.1-0.15 K too cold): GSAT history cannot tell the
+            scenarios apart there; only another forcing input could help
+Training scenarios the held-out run itself misses (underfit, not caused by the
+test scenario) are reported (columns underfit_*) but do not decide the class.
 
 Run (from the repo root), e.g.
     python -m proto_scales.ssm_dit_model.classify_regions \
@@ -164,37 +167,68 @@ def main():
     ho_r, _ = worst_ratio(pred_h[args.model], esm_h, test)
     ssm = worst([sb(pred_h["ssm"], esm_h, s) for s in test]) if has_ssm else None
     ssm_r = worst_ratio(pred_h["ssm"], esm_h, test)[0] if has_ssm else None
-    # in-sample: one model for all its scenarios; worst (relative to floor) over all
+    # in-sample: does adding the test scenario fit it, without breaking the
+    # training scenarios the held-out run fitted?
     ins_scens = [s for s in pred_i[args.model] if s in esm_i]
-    joint_r, joint_where = worst_ratio(pred_i[args.model], esm_i, ins_scens)
-    joint = np.array([sb(pred_i[args.model], esm_i, w)[j] for j, w in enumerate(joint_where)])
     ins_test = worst([sb(pred_i[args.model], esm_i, s) for s in test])
+    ins_test_r = worst_ratio(pred_i[args.model], esm_i, test)[0]
     floor_test = np.stack([floors[s] for s in test]).max(0)
+    R = len(regions)
+    shared = [s for s in ins_scens if s not in test and s in pred_h[args.model] and s in esm_h]
+    if not shared:
+        raise SystemExit("no training scenario in both runs: cannot check the trade-off")
+    b_h = {s: sb(pred_h[args.model], esm_h, s) for s in shared}   # held-out run, own training
+    b_i = {s: sb(pred_i[args.model], esm_i, s) for s in shared}   # in-sample run
+    r_h = np.stack([ratio(b_h[s], s) for s in shared])
+    r_i = np.stack([ratio(b_i[s], s) for s in shared])
+    fitted = r_h <= 1
+    # trade-off: worst in-sample miss among scenarios the held-out run fitted
+    tr = np.where(fitted, r_i, -np.inf)
+    tj = tr.argmax(0)
+    has_fit = fitted.any(0)
+    trade_r = np.where(has_fit, tr[tj, np.arange(R)], 0.0)
+    trade_scen = np.where(has_fit, np.array(shared)[tj], "")
+    trade_bias = np.where(has_fit, np.stack([b_i[s] for s in shared])[tj, np.arange(R)], np.nan)
+    trade_before = np.where(has_fit, np.stack([b_h[s] for s in shared])[tj, np.arange(R)], np.nan)
+    # underfit: training scenarios the held-out run itself misses
+    uj = r_h.argmax(0)
+    underfit = ~fitted.all(0)
+    under_scen = np.where(underfit, np.array(shared)[uj], "")
+    under_bias = np.where(underfit, np.stack([b_h[s] for s in shared])[uj, np.arange(R)], np.nan)
+    reason = np.where(ins_test_r > 1, "test missed in-sample",
+                      np.where(trade_r > 1, np.char.add("breaks ", trade_scen.astype(str)), ""))
 
     first = ssm_r if has_ssm else ho_r
     cls = np.where(first <= 1, "ok",
                    np.where(ho_r <= 1, "ssm",
-                            np.where(joint_r <= 1, "coverage", "ceiling")))
+                            np.where((ins_test_r <= 1) & (trade_r <= 1), "coverage", "ceiling")))
+    reason = np.where(cls == "ceiling", reason, "")
     if not has_ssm:
         cls = np.where(cls == "ssm", "ok", cls)
 
     df = pd.DataFrame(dict(region=regions, cls=cls,
                            ssm_heldout=ssm if has_ssm else np.nan,
                            model_heldout=ho, model_insample_test=ins_test,
-                           model_insample_worst=joint, worst_scenario=joint_where,
-                           noise_floor_test=floor_test,
-                           noise_floor_worst=[floors[w][j] for j, w in enumerate(joint_where)]))
-    df = df.sort_values(["cls", "model_insample_worst"], key=lambda c: c.map(
+                           ceiling_reason=reason,
+                           tradeoff_scenario=trade_scen, tradeoff_before=trade_before,
+                           tradeoff_after=trade_bias,
+                           underfit_scenario=under_scen, underfit_bias=under_bias,
+                           noise_floor_test=floor_test))
+    df = df.sort_values(["cls", "model_heldout"], key=lambda c: c.map(
         {k: i for i, k in enumerate(ORDER)}) if c.name == "cls" else -c.abs())
     df.to_csv(os.path.join(out, "region_classes.csv"), index=False)
 
-    print(f"[classes] {args.model} held out on {test}; in-sample over {len(ins_scens)} scenarios; "
+    print(f"[classes] {args.model} held out on {test}; trade-off checked on {shared}; "
           f"sustained bias = max |{args.window}-yr running mean|, thr max({args.thr} K, "
           f"q{args.noise_q:g} split-half noise floor)"
           f"{'' if has_ssm else ' (no ssm in the held-out run: class ssm not available)'}")
     for c in ORDER:
         sub = df[df.cls == c]
         print(f"  {c:9s} {len(sub):2d}: " + ", ".join(sub.region))
+    n_u = int(underfit.sum())
+    if n_u:
+        print(f"  [warn] in {n_u} regions the held-out run misses one of its own training "
+              f"scenarios (underfit_*): {dict(pd.Series(under_scen[underfit]).value_counts())}")
     print("\n" + df.round(3).to_string(index=False))
 
     # ---- plot: map + bars ---------------------------------------------------
@@ -233,8 +267,10 @@ def main():
         bx.bar(xs - 0.3, d2.ssm_heldout, 0.3, color="tab:purple", label="SSM held out")
     bx.bar(xs, d2.model_heldout, 0.3, color=[COLORS[c] for c in d2.cls], ec="k", lw=0.3,
            label=f"{args.model} held out (colour = class)")
-    bx.bar(xs + 0.3, d2.model_insample_worst, 0.3, color="grey",
-           label=f"{args.model} in-sample, worst scenario")
+    bx.bar(xs + 0.3, d2.model_insample_test, 0.15, color="grey",
+           label=f"{args.model} in-sample, {', '.join(test)}")
+    bx.bar(xs + 0.45, d2.tradeoff_after, 0.15, color="dimgrey", hatch="///", ec="w", lw=0,
+           label=f"{args.model} in-sample, worst previously-fitted scenario")
     for t in (args.thr, -args.thr):
         bx.axhline(t, color="k", lw=0.6, ls="--")
     thr_eff = np.maximum(args.thr, d2.noise_floor_test.values)
@@ -245,7 +281,7 @@ def main():
     bx.set_xticks(xs)
     bx.set_xticklabels(d2.region, rotation=90, fontsize=7)
     bx.set_ylabel("sustained bias [K]")
-    bx.legend(fontsize=8, ncol=3)
+    bx.legend(fontsize=8, ncol=2)
     bx.grid(alpha=0.3, axis="y")
     path = os.path.join(out, "region_classes.png")
     fig.savefig(path, dpi=130)
