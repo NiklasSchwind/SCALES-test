@@ -18,6 +18,9 @@ is the --noise_q quantile of the same statistic applied to split-half noise
 ((mean of half A - mean of half B)/2, rescaled to the variance of the full
 ensemble mean) over --n_splits random splits of the ESM members (needs esmm__
 arrays in predictions.npz, written by eval_linear_response since 2026-12-07).
+Scenarios with fewer than --min_members members (e.g. flat10-*, one member)
+get the floor from pseudo single members of the other scenarios (member minus
+ensemble mean, rescaled), pooled, divided by sqrt(M).
 A region/scenario "fits" if |bias| <= max(thr, floor).
 
 Classes (threshold --thr, default 0.1 K):
@@ -79,6 +82,31 @@ def load_npz(d):
     return regions, preds, esm, memb
 
 
+def pseudo_single_members(members):
+    """[M, Y, R] deviations from the ensemble mean, rescaled to single-member
+    variance: realisations of one member's internal variability."""
+    M = members.shape[0]
+    return (members - np.nanmean(members, 0)) * np.sqrt(M / (M - 1))
+
+
+def pooled_floor(devs, n, length, window, q, rng, n_draws=200):
+    """[R] q-quantile of |sustained bias| of the internal-variability noise of an
+    n-member mean over `length` years, from pseudo single members `devs` (list
+    of [Y, R], other scenarios). Longer series: random `length`-yr stretches."""
+    vals = []
+    for _ in range(n_draws):
+        d = devs[rng.integers(len(devs))]
+        d = d[~np.isnan(d).any(1)]
+        if len(d) > length:
+            i = rng.integers(len(d) - length + 1)
+            d = d[i:i + length]
+        w = min(window, len(d))
+        k = np.ones(w) / w
+        rm = np.stack([np.convolve(d[:, j], k, mode="valid") for j in range(d.shape[1])], 1)
+        vals.append(np.abs(rm).max(0))
+    return np.quantile(np.stack(vals), q, axis=0) / np.sqrt(n)
+
+
 def noise_floor(members, scen, window, from_year, start, n_splits, q, rng):
     """[R] q-quantile of |sustained bias| of split-half noise of the ensemble mean."""
     M = members.shape[0]
@@ -95,12 +123,17 @@ def noise_floor(members, scen, window, from_year, start, n_splits, q, rng):
     return np.quantile(np.stack(vals), q, axis=0)
 
 
+NONSSP_FROM = 0                         # set from --nonssp_from in main
+
+
 def sustained_bias(pred, esm, scen, window, from_year, start):
     """[R] max over time of |running mean of (pred - esm)| (signed value kept)."""
     d = pred - esm                                             # [Y, R]
     yrs = calendar(scen, len(d), start)
     if scen.startswith("ssp") and from_year is not None:
         d = d[yrs >= from_year]
+    elif not scen.startswith("ssp"):
+        d = d[NONSSP_FROM:]
     w = min(window, len(d))
     k = np.ones(w) / w
     rm = np.stack([np.convolve(d[:, j], k, mode="valid") for j in range(d.shape[1])], 1)
@@ -123,6 +156,13 @@ def main():
     p.add_argument("--noise_q", type=float, default=0.9,
                    help="Quantile of the split-half noise statistic used as floor")
     p.add_argument("--n_splits", type=int, default=50)
+    p.add_argument("--min_members", type=int, default=4,
+                   help="Scenarios with fewer ESM members get the noise floor from the "
+                        "member spread of the others (pooled, scaled by 1/sqrt(M))")
+    p.add_argument("--nonssp_from", type=int, default=0,
+                   help="Non-SSP scenarios: only from this many years after the start "
+                        "(e.g. the branch point of flat10-cdr/-zec, where the shared "
+                        "flat10 part is in-sample via the other branch)")
     p.add_argument("--margin", type=float, default=0.03,
                    help="K. Ceiling only if the in-sample miss exceeds the threshold by more "
                         "than this, and a broken scenario got worse by more than this "
@@ -148,13 +188,31 @@ def main():
         return sustained_bias(pr[s], esm[s], s, args.window, args.from_year,
                               args.traj_start_year)
 
+    global NONSSP_FROM
+    NONSSP_FROM = args.nonssp_from
     rng = np.random.default_rng(0)
     floors = {}
-    for s in sorted(set(esm_h) | set(esm_i)):
-        mem = mem_h.get(s, mem_i.get(s))
-        floors[s] = (noise_floor(mem.astype(float), s, args.window, args.from_year,
-                                 args.traj_start_year, args.n_splits, args.noise_q, rng)
-                     if mem is not None else np.zeros(len(regions)))
+    allm = {s: (mem_h.get(s, mem_i.get(s))) for s in sorted(set(esm_h) | set(esm_i))}
+    devs = []                                                  # pseudo single members
+    for s, mem in allm.items():
+        if mem is not None and mem.shape[0] >= args.min_members:
+            d = pseudo_single_members(mem.astype(float))
+            if s.startswith("ssp"):
+                d = d[:, calendar(s, d.shape[1], args.traj_start_year) >= args.from_year]
+            devs += list(d)
+    for s, mem in allm.items():
+        if mem is None:
+            floors[s] = np.zeros(len(regions))
+        elif mem.shape[0] >= args.min_members or not devs:
+            floors[s] = noise_floor(mem.astype(float), s, args.window, args.from_year,
+                                    args.traj_start_year, args.n_splits, args.noise_q, rng)
+        else:
+            L = len(sustained_bias(np.zeros(mem.shape[1:]), np.zeros(mem.shape[1:]), s, 1,
+                                   args.from_year, args.traj_start_year))
+            floors[s] = pooled_floor(devs, mem.shape[0], L, args.window, args.noise_q, rng)
+            print(f"[noise] {s}: {mem.shape[0]} member(s), floor from the spread of "
+                  f"{len(devs)} members of other scenarios: median "
+                  f"{np.median(floors[s]):.3f} K, max {floors[s].max():.3f} K")
     if not mem_h and not mem_i:
         print("[noise] no ESM members in predictions.npz (rerun eval_linear_response): "
               "floor 0, threshold thr only")
