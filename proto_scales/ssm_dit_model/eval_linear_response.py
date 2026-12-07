@@ -381,6 +381,8 @@ def main():
         print(f"[warn] training scenarios without files, skipped (as in training): {skipped}",
               flush=True)
     train = [s for s in train if s in data]
+    if not train:
+        raise SystemExit("no training scenario has data (check --train_scenarios / the cache)")
     scens = [s for s in scens if s in data]
     if args.region not in regions:
         raise SystemExit(f"region {args.region!r} not in the data; regions: {regions}")
