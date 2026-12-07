@@ -64,7 +64,9 @@ Output (in --out, default <run_dir>/linear_response or ./linear_response):
                           dependence shows as differently shaped normalised
                           curves for 1, 2 and 4 K steps)
     predictions.npz       ensemble-mean predictions per scenario and model, for
-                          overlaying with eval_elbo_dit_bias output
+                          overlaying with eval_elbo_dit_bias output; also the
+                          ESM members (esmm__<scen>, [M, Y, R]) for the noise
+                          floor in classify_regions
 """
 
 import argparse
@@ -164,14 +166,20 @@ def fit(stats, lam):
     return beta, my - mx @ beta
 
 
+def stack_members(arrs, dtype=float):
+    """[M, Y, ...] of [Y_m, ...] arrays aligned at their start (NaN past a
+    member's end)."""
+    Y = max(len(a) for a in arrs)
+    out = np.full((len(arrs), Y) + arrs[0].shape[1:], np.nan, dtype=dtype)
+    for i, a in enumerate(arrs):
+        out[i, :len(a)] = a
+    return out
+
+
 def ens_mean(arrs):
     """Mean over members of [Y_m, ...] arrays aligned at their start (NaN past
     a member's end)."""
-    Y = max(len(a) for a in arrs)
-    out = np.full((len(arrs), Y) + arrs[0].shape[1:], np.nan)
-    for i, a in enumerate(arrs):
-        out[i, :len(a)] = a
-    return np.nanmean(out, axis=0)
+    return np.nanmean(stack_members(arrs), axis=0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -500,6 +508,7 @@ def main():
     np.savez(os.path.join(out, "predictions.npz"),
              regions=np.array(regions), **{f"{k}__{s}": preds[k][s] for k in methods for s in scens},
              **{f"esm__{s}": target[s] for s in scens},
+             **{f"esmm__{s}": stack_members(T[s], np.float32) for s in scens},
              **{f"gsat__{s}": ens_mean([m["g"] for m in data[s]]) for s in scens})
 
     # ---- plot ---------------------------------------------------------------

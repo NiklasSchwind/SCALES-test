@@ -12,6 +12,14 @@ Error measure, per region and scenario: the largest |30-yr running mean| of
 --from_year for SSPs). The running mean removes year-to-year noise and short
 volcanic spikes; what remains is a sustained bias.
 
+Noise floor: the ESM ensemble mean itself carries internal variability, and the
+max over all 30-yr windows picks its extremes. Per region and scenario the floor
+is the --noise_q quantile of the same statistic applied to split-half noise
+((mean of half A - mean of half B)/2, rescaled to the variance of the full
+ensemble mean) over --n_splits random splits of the ESM members (needs esmm__
+arrays in predictions.npz, written by eval_linear_response since 2026-12-07).
+A region/scenario "fits" if |bias| <= max(thr, floor).
+
 Classes (threshold --thr, default 0.1 K):
   ok        the SSM (or, without --ssm_run, the judged model) is within thr
             on the held-out scenario
@@ -54,14 +62,32 @@ def load_npz(d):
         raise SystemExit(f"no predictions.npz in {d}")
     z = np.load(path, allow_pickle=False)
     regions = [str(r) for r in z["regions"]]
-    preds, esm = {}, {}
+    preds, esm, memb = {}, {}, {}
     for k in z.files:
         if k.startswith("esm__"):
             esm[k[5:]] = z[k]
+        elif k.startswith("esmm__"):
+            memb[k[6:]] = z[k]
         elif "__" in k and not k.startswith("gsat__"):
             m, s = k.split("__", 1)
             preds.setdefault(m, {})[s] = z[k]
-    return regions, preds, esm
+    return regions, preds, esm, memb
+
+
+def noise_floor(members, scen, window, from_year, start, n_splits, q, rng):
+    """[R] q-quantile of |sustained bias| of split-half noise of the ensemble mean."""
+    M = members.shape[0]
+    if M < 2:
+        return np.zeros(members.shape[-1])
+    a = M // 2
+    scale = np.sqrt((1.0 / M) / (1.0 / a + 1.0 / (M - a)))
+    zero = np.zeros(members.shape[1:])
+    vals = []
+    for _ in range(n_splits):
+        p = rng.permutation(M)
+        d = scale * (np.nanmean(members[p[:a]], 0) - np.nanmean(members[p[a:]], 0))
+        vals.append(np.abs(sustained_bias(np.nan_to_num(d), zero, scen, window, from_year, start)))
+    return np.quantile(np.stack(vals), q, axis=0)
 
 
 def sustained_bias(pred, esm, scen, window, from_year, start):
@@ -89,12 +115,15 @@ def main():
     p.add_argument("--from_year", type=int, default=1850,
                    help="SSPs: only from this calendar year (e.g. 2015 to ignore the historical)")
     p.add_argument("--traj_start_year", type=int, default=1850)
+    p.add_argument("--noise_q", type=float, default=0.9,
+                   help="Quantile of the split-half noise statistic used as floor")
+    p.add_argument("--n_splits", type=int, default=50)
     p.add_argument("--out", default=None)
     args = p.parse_args()
     out = args.out or args.heldout
 
-    reg_h, pred_h, esm_h = load_npz(args.heldout)
-    reg_i, pred_i, esm_i = load_npz(args.insample)
+    reg_h, pred_h, esm_h, mem_h = load_npz(args.heldout)
+    reg_i, pred_i, esm_i, mem_i = load_npz(args.insample)
     if reg_h != reg_i:
         raise SystemExit("the two runs have different regions")
     regions = reg_h
@@ -110,36 +139,58 @@ def main():
         return sustained_bias(pr[s], esm[s], s, args.window, args.from_year,
                               args.traj_start_year)
 
+    rng = np.random.default_rng(0)
+    floors = {}
+    for s in sorted(set(esm_h) | set(esm_i)):
+        mem = mem_h.get(s, mem_i.get(s))
+        floors[s] = (noise_floor(mem.astype(float), s, args.window, args.from_year,
+                                 args.traj_start_year, args.n_splits, args.noise_q, rng)
+                     if mem is not None else np.zeros(len(regions)))
+    if not mem_h and not mem_i:
+        print("[noise] no ESM members in predictions.npz (rerun eval_linear_response): "
+              "floor 0, threshold thr only")
+
+    def ratio(v, s):                                           # >1: misses
+        return np.abs(v) / np.maximum(args.thr, floors[s])
+
     # held out: worst over the test scenarios
     def worst(vals):
         v = np.stack(vals)
         return v[np.abs(v).argmax(0), np.arange(v.shape[1])]
+    def worst_ratio(pr, esm, scs):
+        r = np.stack([ratio(sb(pr, esm, s), s) for s in scs])
+        return r.max(0), [scs[j] for j in r.argmax(0)]
     ho = worst([sb(pred_h[args.model], esm_h, s) for s in test])
+    ho_r, _ = worst_ratio(pred_h[args.model], esm_h, test)
     ssm = worst([sb(pred_h["ssm"], esm_h, s) for s in test]) if has_ssm else None
-    # in-sample: one model for all its scenarios; worst over all of them
+    ssm_r = worst_ratio(pred_h["ssm"], esm_h, test)[0] if has_ssm else None
+    # in-sample: one model for all its scenarios; worst (relative to floor) over all
     ins_scens = [s for s in pred_i[args.model] if s in esm_i]
-    per_scen = {s: sb(pred_i[args.model], esm_i, s) for s in ins_scens}
-    joint = worst(list(per_scen.values()))
-    joint_where = [ins_scens[j] for j in np.abs(np.stack(list(per_scen.values()))).argmax(0)]
-    ins_test = worst([per_scen[s] for s in test])
+    joint_r, joint_where = worst_ratio(pred_i[args.model], esm_i, ins_scens)
+    joint = np.array([sb(pred_i[args.model], esm_i, w)[j] for j, w in enumerate(joint_where)])
+    ins_test = worst([sb(pred_i[args.model], esm_i, s) for s in test])
+    floor_test = np.stack([floors[s] for s in test]).max(0)
 
-    first = np.abs(ssm) if has_ssm else np.abs(ho)
-    cls = np.where(first <= args.thr, "ok",
-                   np.where(np.abs(ho) <= args.thr, "ssm",
-                            np.where(np.abs(joint) <= args.thr, "coverage", "ceiling")))
+    first = ssm_r if has_ssm else ho_r
+    cls = np.where(first <= 1, "ok",
+                   np.where(ho_r <= 1, "ssm",
+                            np.where(joint_r <= 1, "coverage", "ceiling")))
     if not has_ssm:
         cls = np.where(cls == "ssm", "ok", cls)
 
     df = pd.DataFrame(dict(region=regions, cls=cls,
                            ssm_heldout=ssm if has_ssm else np.nan,
                            model_heldout=ho, model_insample_test=ins_test,
-                           model_insample_worst=joint, worst_scenario=joint_where))
+                           model_insample_worst=joint, worst_scenario=joint_where,
+                           noise_floor_test=floor_test,
+                           noise_floor_worst=[floors[w][j] for j, w in enumerate(joint_where)]))
     df = df.sort_values(["cls", "model_insample_worst"], key=lambda c: c.map(
         {k: i for i, k in enumerate(ORDER)}) if c.name == "cls" else -c.abs())
     df.to_csv(os.path.join(out, "region_classes.csv"), index=False)
 
     print(f"[classes] {args.model} held out on {test}; in-sample over {len(ins_scens)} scenarios; "
-          f"sustained bias = max |{args.window}-yr running mean|, thr {args.thr} K"
+          f"sustained bias = max |{args.window}-yr running mean|, thr max({args.thr} K, "
+          f"q{args.noise_q:g} split-half noise floor)"
           f"{'' if has_ssm else ' (no ssm in the held-out run: class ssm not available)'}")
     for c in ORDER:
         sub = df[df.cls == c]
@@ -173,7 +224,7 @@ def main():
         ax.fill([], [], color=COLORS[c], label=f"{c} ({int((df.cls == c).sum())})")
     ax.legend(loc="lower left", fontsize=9)
     ax.set_title(f"GSAT-only emulation of held-out {', '.join(test)}: region classes "
-                 f"(sustained bias > {args.thr} K)", fontsize=11)
+                 f"(sustained bias > max({args.thr} K, noise floor))", fontsize=11)
 
     bx = fig.add_axes([0.05, 0.07, 0.92, 0.28])
     d2 = df.sort_values("model_heldout", key=lambda c: -c.abs())
@@ -186,6 +237,10 @@ def main():
            label=f"{args.model} in-sample, worst scenario")
     for t in (args.thr, -args.thr):
         bx.axhline(t, color="k", lw=0.6, ls="--")
+    thr_eff = np.maximum(args.thr, d2.noise_floor_test.values)
+    bx.scatter(xs, thr_eff, marker="_", s=150, lw=2, color="k", zorder=3,
+               label=f"threshold incl. noise floor ({', '.join(test)})")
+    bx.scatter(xs, -thr_eff, marker="_", s=150, lw=2, color="k", zorder=3)
     bx.axhline(0, color="k", lw=0.6)
     bx.set_xticks(xs)
     bx.set_xticklabels(d2.region, rotation=90, fontsize=7)
