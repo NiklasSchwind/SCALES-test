@@ -33,6 +33,8 @@ Classes (threshold --thr, default 0.1 K):
             breaks a scenario that the held-out run fitted (BOB: ssp126 in,
             ssp534-over 0.1-0.15 K too cold): GSAT history cannot tell the
             scenarios apart there; only another forcing input could help
+Ceiling needs a clear miss: more than --margin above the threshold, and for a
+broken scenario also more than --margin worse than in the held-out run.
 Training scenarios the held-out run itself misses (underfit, not caused by the
 test scenario) are reported (columns underfit_*) but do not decide the class.
 
@@ -121,6 +123,10 @@ def main():
     p.add_argument("--noise_q", type=float, default=0.9,
                    help="Quantile of the split-half noise statistic used as floor")
     p.add_argument("--n_splits", type=int, default=50)
+    p.add_argument("--margin", type=float, default=0.03,
+                   help="K. Ceiling only if the in-sample miss exceeds the threshold by more "
+                        "than this, and a broken scenario got worse by more than this "
+                        "(the two runs are separate trainings: avoids flips at the threshold)")
     p.add_argument("--out", default=None)
     args = p.parse_args()
     out = args.out or args.heldout
@@ -171,7 +177,9 @@ def main():
     # training scenarios the held-out run fitted?
     ins_scens = [s for s in pred_i[args.model] if s in esm_i]
     ins_test = worst([sb(pred_i[args.model], esm_i, s) for s in test])
-    ins_test_r = worst_ratio(pred_i[args.model], esm_i, test)[0]
+    def ratio_m(v, s):                                         # >1: clearly misses
+        return np.abs(v) / (np.maximum(args.thr, floors[s]) + args.margin)
+    ins_test_r = np.stack([ratio_m(sb(pred_i[args.model], esm_i, s), s) for s in test]).max(0)
     floor_test = np.stack([floors[s] for s in test]).max(0)
     R = len(regions)
     shared = [s for s in ins_scens if s not in test and s in pred_h[args.model] and s in esm_h]
@@ -182,8 +190,11 @@ def main():
     r_h = np.stack([ratio(b_h[s], s) for s in shared])
     r_i = np.stack([ratio(b_i[s], s) for s in shared])
     fitted = r_h <= 1
-    # trade-off: worst in-sample miss among scenarios the held-out run fitted
-    tr = np.where(fitted, r_i, -np.inf)
+    # trade-off: worst in-sample miss among scenarios the held-out run fitted;
+    # counts only if clearly over the threshold and clearly worse than before
+    rm_i = np.stack([ratio_m(b_i[s], s) for s in shared])
+    worse = np.stack([np.abs(b_i[s]) - np.abs(b_h[s]) > args.margin for s in shared])
+    tr = np.where(fitted, np.where(worse, rm_i, np.minimum(rm_i, 1.0)), -np.inf)
     tj = tr.argmax(0)
     has_fit = fitted.any(0)
     trade_r = np.where(has_fit, tr[tj, np.arange(R)], 0.0)
@@ -220,7 +231,7 @@ def main():
 
     print(f"[classes] {args.model} held out on {test}; trade-off checked on {shared}; "
           f"sustained bias = max |{args.window}-yr running mean|, thr max({args.thr} K, "
-          f"q{args.noise_q:g} split-half noise floor)"
+          f"q{args.noise_q:g} split-half noise floor); ceiling needs > threshold + {args.margin} K"
           f"{'' if has_ssm else ' (no ssm in the held-out run: class ssm not available)'}")
     for c in ORDER:
         sub = df[df.cls == c]
