@@ -205,6 +205,8 @@ def build_arg_parser():
                    help="Keep B u_t in the z transition (the old filter-bank z). Default off: with reservoirs, z is the unforced state. --trans_hidden adds an MLP(z, u) either way")
     p.add_argument("--cond_mem_u", action="store_false", dest="cond_baseline",
                    help="DiT conditioning with the old window-local GSAT memory kernels instead of the projected SSM baseline")
+    p.add_argument("--cond_no_u", action="store_true",
+                   help="With the baseline conditioning: leave the instantaneous GSAT out of the DiT conditioning, so forced information reaches the DiT only through the SSM baseline")
     p.add_argument("--baseline_rank", type=int, default=32,
                    help="Width of the baseline projection in the DiT conditioning")
     p.add_argument("--pr_emission", action="store_true",
@@ -351,6 +353,7 @@ if __name__ == "__main__":
             forced_readout_hidden=args.forced_readout_hidden,
             warming_taus=tuple(args.warming_taus),
             cond_baseline=args.cond_baseline, baseline_rank=args.baseline_rank,
+            cond_u=not args.cond_no_u,
             pr_emission_hidden=args.pr_emission_hidden,
             pr_weight=args.pr_weight, pr_detach_z=args.pr_detach_z,
             dit_residual=args.dit_residual,

@@ -751,7 +751,7 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
                  dit_residual=False, pr_weight=1.0, pr_detach_z=True,
                  enc_context_len=None, rollout_obs_var=False,
                  ssm_only=False, ctx_offset_std=0.0,
-                 cond_baseline=False, baseline_rank=32,
+                 cond_baseline=False, baseline_rank=32, cond_u=True,
                  **kwargs):
         super().__init__(
             ssm=ssm, y_dim=y_dim, u_dim=u_dim,
@@ -786,7 +786,11 @@ class AnnualELBOOutpaintingDiT(AnnualSSMOutpaintingDiT):
                 timescales_years=kwargs.get("timescales_years", (1.0, 5.0, 20.0)),
                 learnable_timescales=kwargs.get("learnable_timescales", True),
                 field_memory_rank=kwargs.get("field_memory_rank", 32),
-                baseline_rank=baseline_rank)
+                baseline_rank=baseline_rank, cond_u=cond_u)
+        elif not cond_u:
+            raise ValueError("cond_u=False needs cond_baseline (otherwise the DiT "
+                             "would get no forced information besides z)")
+        self.cond_u = bool(cond_u)
         # A frozen latent process is frozen entirely, pr head included: the
         # DiT's baseline must not move under it.
         frozen = self.ssm_encoder.frozen
@@ -1114,19 +1118,26 @@ class BaselineConditioning(nn.Module):
     so the inherited DiT code passes it through unchanged.
 
         c_t = MLP([z_t, P_b b_t, P_f mem_y, month_t, u_t])
+
+    `cond_u=False` drops u_t: the forced information then reaches the DiT
+    only through the baseline, so the DiT cannot learn a shortcut from the
+    instantaneous GSAT (which generalises badly where the regional response
+    lags GSAT differently than in training, e.g. SOO in SSP126).
     """
 
     def __init__(self, y_dim, u_dim, z_dim, base_dim, cond_dim=256,
                  timescales_years=(1.0, 5.0, 20.0), learnable_timescales=True,
-                 field_memory_rank=32, baseline_rank=32, month_embed_dim=32):
+                 field_memory_rank=32, baseline_rank=32, month_embed_dim=32, cond_u=True):
         super().__init__()
         self.z_dim = z_dim
+        self.cond_u = bool(cond_u)
         self.base_dim = base_dim
         self.mem_y = MultiTimescaleMemory(timescales_years, learnable=learnable_timescales)
         self.field_mem_proj = nn.Linear(2 * y_dim * self.mem_y.n_tau, field_memory_rank)
         self.base_proj = nn.Linear(base_dim, baseline_rank)
         self.month_embed = nn.Embedding(MONTHS_PER_YEAR, month_embed_dim)
-        in_dim = z_dim + baseline_rank + field_memory_rank + month_embed_dim + u_dim
+        in_dim = z_dim + baseline_rank + field_memory_rank + month_embed_dim + (
+            u_dim if self.cond_u else 0)
         self.proj = nn.Sequential(nn.Linear(in_dim, cond_dim), nn.SiLU(),
                                   nn.Linear(cond_dim, cond_dim))
 
@@ -1138,7 +1149,10 @@ class BaselineConditioning(nn.Module):
             B, 1, mem_y_ctx.shape[-1])
         mem_y = torch.cat([mem_y_ctx, last.expand(B, n_total - n_ctx, -1)], dim=1)
         m_emb = self.month_embed(month_index(start_month, n_total, z.device)).expand(B, -1, -1)
-        c = torch.cat([zz, self.base_proj(base), self.field_mem_proj(mem_y), m_emb, u_full], dim=-1)
+        parts = [zz, self.base_proj(base), self.field_mem_proj(mem_y), m_emb]
+        if self.cond_u:
+            parts.append(u_full)
+        c = torch.cat(parts, dim=-1)
         return self.proj(c)
 
 
@@ -1249,6 +1263,8 @@ def model_kwargs_from_config(cfg):
     kw = {dst: cfg[src] for src, dst in _CFG_MAP.items() if src in cfg}
     if "fixed_timescales" in cfg:
         kw["learnable_timescales"] = not cfg["fixed_timescales"]
+    if cfg.get("cond_no_u"):
+        kw["cond_u"] = False
     if "timescales_years" in kw:
         kw["timescales_years"] = tuple(kw["timescales_years"])
     return kw
@@ -1367,6 +1383,13 @@ def load_elbo_dit_annual(run_dir, y_dim, u_dim=1, device="gpu", ema=True,
     if kw["cond_baseline"]:
         kw["baseline_rank"] = int(state_dict["cond_builder.base_proj.weight"].shape[0])
     model = build_model(y_dim, u_dim, device=device, **kw)
+    # cond_u, read off the weights too (config.txt may predate the option)
+    key = "cond_builder.proj.0.weight"
+    if kw["cond_baseline"] and key in state_dict:
+        n_ck, n_mod = state_dict[key].shape[1], model.state_dict()[key].shape[1]
+        if n_ck != n_mod and abs(n_ck - n_mod) == u_dim:
+            kw["cond_u"] = n_ck > n_mod
+            model = build_model(y_dim, u_dim, device=device, **kw)
     model.load_state_dict(state_dict)
     model.eval()
 

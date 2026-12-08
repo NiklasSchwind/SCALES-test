@@ -59,11 +59,21 @@ from proto_scales.ssm_dit_model.eval_linear_response import (
 def build_with_readout(run, R, checkpoint, hidden, warming_taus, reinit=False):
     """The trained model, and the same model + a zero-initialised forced readout.
     If the run already has a readout (trained jointly), the model is reused: its
-    readout is refitted from its trained weights (or, with `reinit`, from a fresh
-    init with a zero last layer); --hidden / --warming_taus are then ignored."""
+    readout is refitted from its trained weights; with `reinit` from a fresh init
+    with a zero last layer, and with a new architecture if --hidden /
+    --warming_taus differ from the run's (otherwise they are ignored)."""
     old, tas_sc, _, u_sc = load_elbo_dit_annual(run, R, 1, device="cpu", checkpoint=checkpoint)
     sd = old.state_dict()
-    if any("forced_readout" in k for k in sd):
+    has = any("forced_readout" in k for k in sd)
+    if has and reinit:
+        ssm0 = old.ssm_encoder.ssm
+        h0, t0 = ssm0.forced_readout[0].out_features, tuple(float(t) for t in ssm0.warming_taus)
+        if (h0, t0) != (hidden, tuple(map(float, warming_taus))):
+            print(f"[setup] replacing the run's readout MLP({h0}), integrators {t0} yr by "
+                  f"MLP({hidden}), integrators {tuple(warming_taus)} yr (fresh init)", flush=True)
+            sd = {k: v for k, v in sd.items() if "forced_readout" not in k and "warming_taus" not in k}
+            has = False
+    if has:
         new = copy.deepcopy(old).eval()
         ssm = new.ssm_encoder.ssm
         h = ssm.forced_readout[0].out_features
@@ -188,6 +198,7 @@ def bias_table(arrs, readout, R, ts, scens, ri, region, start):
         rows = arrs[s]
         esm = ens_mean([r["tas"].numpy() * ts for r in rows])
         base = ens_mean([r["old"].numpy() * ts for r in rows])
+        lin = ens_mean([r["base"].numpy() * ts for r in rows])
         new = ens_mean([(r["base"] + readout(r["X"])[..., :R]).numpy() * ts for r in rows])
         yrs = calendar(s, len(esm), start)
         cells = []
@@ -200,10 +211,11 @@ def bias_table(arrs, readout, R, ts, scens, ri, region, start):
             if sel.any():
                 b0 = np.mean((base - esm)[sel, ri])
                 b1 = np.mean((new - esm)[sel, ri])
-                cells.append(f"{name} {b0:+.3f} -> {b1:+.3f}")
+                bl = np.mean((lin - esm)[sel, ri])
+                cells.append(f"{name} {b0:+.3f} -> {b1:+.3f} (lin {bl:+.3f})")
         rm0 = np.sqrt(np.mean((base - esm) ** 2, 0))
         rm1 = np.sqrt(np.mean((new - esm) ** 2, 0))
-        print(f"  {s:32s} {region} bias (K, old -> new): " + " | ".join(cells)
+        print(f"  {s:32s} {region} bias (K, old -> new (lin = without readout)): " + " | ".join(cells)
               + f" || RMSE median over regions {np.median(rm0):.3f} -> {np.median(rm1):.3f}")
 
 
@@ -234,7 +246,8 @@ def main():
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--reinit", action="store_true",
                    help="Run with a jointly trained readout: refit it from a fresh init "
-                        "instead of from its trained weights")
+                        "instead of from its trained weights; with --hidden/--warming_taus "
+                        "different from the run's, the readout is replaced by that one")
     p.add_argument("--out", default=None, help="Default: <ssm_run>_forced_readout")
     args = p.parse_args()
     threads = args.threads or os.environ.get("SLURM_CPUS_PER_TASK")

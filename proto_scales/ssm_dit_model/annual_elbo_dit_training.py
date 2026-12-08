@@ -136,6 +136,7 @@ def run_train(
     warming_taus=(1000.0,),
     cond_baseline=False,
     baseline_rank=32,
+    cond_u=True,
     pr_weight=1.0,
     pr_detach_z=True,
     dit_residual=False,
@@ -341,7 +342,7 @@ def run_train(
         dit_residual=dit_residual, pr_weight=pr_weight, pr_detach_z=pr_detach_z,
         enc_context_len=enc_context_len, rollout_obs_var=rollout_obs_var,
         ssm_only=ssm_only, ctx_offset_std=ctx_offset_std,
-        cond_baseline=cond_baseline, baseline_rank=baseline_rank,
+        cond_baseline=cond_baseline, baseline_rank=baseline_rank, cond_u=cond_u,
     ).to(device)
 
     n_blocks = raw_model.n_blocks(horizon)
@@ -387,7 +388,7 @@ def run_train(
               f"{' + B u' if z_forced else ' (no B u: z is the unforced state)'}"
               f"{f' + MLP(z, u) [{trans_hidden}]' if trans_hidden else ''}")
         print(f"[model] DiT conditioning: "
-              f"{f'z + baseline (rank {baseline_rank}) + u + month + field memory' if cond_baseline else 'z + GSAT memory kernels + u + month + field memory'}")
+              f"{f'z + baseline (rank {baseline_rank}) + {"u + " if cond_u else ""}month + field memory' if cond_baseline else 'z + GSAT memory kernels + u + month + field memory'}")
         print(f"[model] DiT target: "
               f"{'residual field - SSM baseline (tas + pr)' if dit_residual else 'full field'}")
         if raw_model.use_ssm_aux:
