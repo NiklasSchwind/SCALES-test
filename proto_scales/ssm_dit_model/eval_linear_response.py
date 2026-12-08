@@ -206,6 +206,7 @@ def load(model_path, scenarios, cache):
         s = t["name"].split(":")[0]
         data.setdefault(s, []).append(dict(g=annual(t["u"][:, 0]), tas=annual(t["tas"])))
     if cache and trajs:
+        os.makedirs(os.path.dirname(os.path.abspath(cache)), exist_ok=True)
         with open(cache, "wb") as f:
             pickle.dump((data, regions), f)
         print(f"[data] cached in {cache}", flush=True)

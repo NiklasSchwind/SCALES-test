@@ -24,7 +24,7 @@ and DiT + the readout), the old scalers, config.txt (+ the readout settings)
 and train_scenarios.txt. The loaders detect the readout from the weights, so
 
     python -m proto_scales.ssm_dit_model.eval_linear_response \
-        --cache annual_ACCESS-ESM1-5.pkl --ssm_run <out> --test_scenarios ssp126
+        --cache <ssm_run>/annual_ACCESS-ESM1-5.pkl --ssm_run <out> --test_scenarios ssp126
 
 shows the new forced response, and a DiT fine-tune on the new baseline is
 
@@ -33,12 +33,14 @@ shows the new forced response, and a DiT fine-tune on the new baseline is
         --weights_file <out>/model_out --ssm_weights <out>/model_out \
         --scaler_run_dir <out> --freeze_ssm
 
-Runs on CPU in minutes from the cache that `eval_linear_response` writes.
+Runs on CPU in minutes. Data: the annual cache (--cache, the same format as
+eval_linear_response's); without one, or for scenarios it lacks, the ESM files
+are read on the cluster (--cluster, --esm) and the cache is written/extended
+(default <ssm_run>/annual_<esm>.pkl), so the first run needs file access.
 """
 
 import argparse
 import os
-import pickle
 import shutil
 import time
 
@@ -50,16 +52,7 @@ from proto_scales.ssm_dit_model.annual_elbo_dit import (
     build_model, load_elbo_dit_annual, load_matching, model_kwargs_from_config,
     read_run_config, ssm_kwargs_from_state_dict)
 from proto_scales.ssm_dit_model.eval_linear_response import (
-    PERIODS, calendar, drop_nonfinite, ens_mean)
-
-
-def load_cache(path, scenarios):
-    with open(path, "rb") as f:
-        data, regions = pickle.load(f)
-    absent = [s for s in scenarios if s not in data]
-    if absent:
-        print(f"[warn] not in the cache, skipped: {absent}", flush=True)
-    return {s: data[s] for s in scenarios if s in data}, regions
+    MODEL_PATHS, PERIODS, calendar, drop_nonfinite, ens_mean, load)
 
 
 def build_with_readout(run, R, checkpoint, hidden, warming_taus):
@@ -197,8 +190,12 @@ def main():
     p.add_argument("--ssm_run", required=True, help="Trained annual_elbo_dit run directory")
     p.add_argument("--ssm_checkpoint", default=None,
                    help="Epoch number or model_out (default: latest epoch, else model_out)")
-    p.add_argument("--cache", required=True,
-                   help="annual_<esm>.pkl from eval_linear_response (members' GSAT and tas)")
+    p.add_argument("--cache", default=None,
+                   help="Annual-data cache (members' GSAT and tas), shared with "
+                        "eval_linear_response. Missing scenarios are read from the ESM "
+                        "files (--cluster, --esm) and added. Default <ssm_run>/annual_<esm>.pkl")
+    p.add_argument("--cluster", default="IIASA", choices=list(MODEL_PATHS))
+    p.add_argument("--esm", default="ACCESS-ESM1-5")
     p.add_argument("--train_scenarios", nargs="+", default=None,
                    help="Default: the run's train_scenarios.txt")
     p.add_argument("--test_scenarios", nargs="+", default=["ssp126"],
@@ -229,7 +226,9 @@ def main():
     leak = sorted(set(train) & set(args.test_scenarios))
     if leak:
         print(f"[warn] test scenarios also in training: {leak}", flush=True)
-    data, regions = load_cache(args.cache, list(dict.fromkeys(train + args.test_scenarios)))
+    cache = args.cache or os.path.join(run, f"annual_{args.esm}.pkl")
+    data, regions = load(MODEL_PATHS[args.cluster].format(model=args.esm),
+                         list(dict.fromkeys(train + args.test_scenarios)), cache)
     data = drop_nonfinite(data, regions)
     train = [s for s in train if s in data]
     if args.region not in regions:
