@@ -387,8 +387,10 @@ def run_train(
         print(f"[model] transition: decay * z"
               f"{' + B u' if z_forced else ' (no B u: z is the unforced state)'}"
               f"{f' + MLP(z, u) [{trans_hidden}]' if trans_hidden else ''}")
-        print(f"[model] DiT conditioning: "
-              f"{f'z + baseline (rank {baseline_rank}) + {"u + " if cond_u else ""}month + field memory' if cond_baseline else 'z + GSAT memory kernels + u + month + field memory'}")
+        cond_desc = (f"z + baseline (rank {baseline_rank}) + " + ("u + " if cond_u else "")
+                     + "month + field memory" if cond_baseline
+                     else "z + GSAT memory kernels + u + month + field memory")
+        print(f"[model] DiT conditioning: {cond_desc}")
         print(f"[model] DiT target: "
               f"{'residual field - SSM baseline (tas + pr)' if dit_residual else 'full field'}")
         if raw_model.use_ssm_aux:
