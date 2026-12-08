@@ -40,6 +40,7 @@ are read on the cluster (--cluster, --esm) and the cache is written/extended
 """
 
 import argparse
+import copy
 import os
 import shutil
 import time
@@ -55,12 +56,29 @@ from proto_scales.ssm_dit_model.eval_linear_response import (
     MODEL_PATHS, PERIODS, calendar, drop_nonfinite, ens_mean, load)
 
 
-def build_with_readout(run, R, checkpoint, hidden, warming_taus):
-    """The trained model, and the same model + a zero-initialised forced readout."""
+def build_with_readout(run, R, checkpoint, hidden, warming_taus, reinit=False):
+    """The trained model, and the same model + a zero-initialised forced readout.
+    If the run already has a readout (trained jointly), the model is reused: its
+    readout is refitted from its trained weights (or, with `reinit`, from a fresh
+    init with a zero last layer); --hidden / --warming_taus are then ignored."""
     old, tas_sc, _, u_sc = load_elbo_dit_annual(run, R, 1, device="cpu", checkpoint=checkpoint)
     sd = old.state_dict()
     if any("forced_readout" in k for k in sd):
-        raise SystemExit(f"{run} already has a forced readout")
+        new = copy.deepcopy(old).eval()
+        ssm = new.ssm_encoder.ssm
+        h = ssm.forced_readout[0].out_features
+        taus = tuple(float(t) for t in ssm.warming_taus)
+        print(f"[setup] {run} already has a forced readout (MLP({h}), integrators {taus} yr): "
+              f"refitting it {'from a fresh init' if reinit else 'from its trained weights'}"
+              + ("" if (h, taus) == (hidden, tuple(map(float, warming_taus)))
+                 else " (its own architecture; --hidden/--warming_taus ignored)"), flush=True)
+        if reinit:
+            for m in ssm.forced_readout:
+                if isinstance(m, nn.Linear):
+                    m.reset_parameters()
+            nn.init.zeros_(ssm.forced_readout[-1].weight)
+            nn.init.zeros_(ssm.forced_readout[-1].bias)
+        return old.eval(), new, tas_sc, u_sc, h, taus
     kw = model_kwargs_from_config(read_run_config(run))
     kw.update(ssm_kwargs_from_state_dict(sd, R, 1))
     kw["cond_baseline"] = "cond_builder.base_proj.weight" in sd
@@ -72,21 +90,25 @@ def build_with_readout(run, R, checkpoint, hidden, warming_taus):
     if unexpected or mismatched or not all("forced_readout" in k or "warming_taus" in k
                                            for k in missing):
         raise SystemExit("could not rebuild the trained model with a readout")
-    return old.eval(), new, tas_sc, u_sc
+    return old.eval(), new, tas_sc, u_sc, hidden, tuple(map(float, warming_taus))
 
 
 @torch.no_grad()
-def member_arrays(ssm, data, um, us, tm, ts):
+def member_arrays(ssm, data, um, us, tm, ts, old_ssm=None):
     """Per member: X = [u, f] (the readout's input), the forced emission at z = 0
-    (normalised) and the normalised tas."""
+    without the readout (base) and with the current one (old), and tas; all
+    normalised."""
     out = {}
     for s, members in data.items():
         rows = []
         for m in members:
             u = torch.tensor((m["g"] - um) / us, dtype=torch.float32).reshape(1, -1, 1)
             f = ssm.forcing_features(u)
-            base = ssm.emit_mean(torch.zeros(1, u.shape[1], ssm.z_dim), u, f)[0]
-            rows.append(dict(X=torch.cat([u, f], -1)[0], base=base,
+            z0 = torch.zeros(1, u.shape[1], ssm.z_dim)
+            cur = ssm.emit_mean(z0, u, f)[0]
+            base = cur - ssm.forced_nonlinear(u, f)[0] if ssm.forced_readout is not None else cur
+            old = cur if old_ssm is None else old_ssm.emit_mean(z0, u, old_ssm.forcing_features(u))[0]
+            rows.append(dict(X=torch.cat([u, f], -1)[0], base=base, old=old,
                              tas=torch.tensor((m["tas"] - tm) / ts, dtype=torch.float32)))
         out[s] = rows
     return out
@@ -165,7 +187,7 @@ def bias_table(arrs, readout, R, ts, scens, ri, region, start):
     for s in scens:
         rows = arrs[s]
         esm = ens_mean([r["tas"].numpy() * ts for r in rows])
-        base = ens_mean([r["base"].numpy() * ts for r in rows])
+        base = ens_mean([r["old"].numpy() * ts for r in rows])
         new = ens_mean([(r["base"] + readout(r["X"])[..., :R]).numpy() * ts for r in rows])
         yrs = calendar(s, len(esm), start)
         cells = []
@@ -210,6 +232,9 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--traj_start_year", type=int, default=1850)
     p.add_argument("--threads", type=int, default=None)
+    p.add_argument("--reinit", action="store_true",
+                   help="Run with a jointly trained readout: refit it from a fresh init "
+                        "instead of from its trained weights")
     p.add_argument("--out", default=None, help="Default: <ssm_run>_forced_readout")
     args = p.parse_args()
     threads = args.threads or os.environ.get("SLURM_CPUS_PER_TASK")
@@ -235,18 +260,18 @@ def main():
         raise SystemExit(f"region {args.region!r} not in the cache")
     R, ri = len(regions), regions.index(args.region)
 
-    old, model, tas_sc, u_sc = build_with_readout(run, R, args.ssm_checkpoint,
-                                                  args.hidden, args.warming_taus)
+    old, model, tas_sc, u_sc, hidden, taus = build_with_readout(
+        run, R, args.ssm_checkpoint, args.hidden, args.warming_taus, args.reinit)
     ssm = model.ssm_encoder.ssm
     um, us = float(np.ravel(u_sc.mean_)[0]), float(np.ravel(u_sc.std_)[0])
     tm = np.asarray(tas_sc.mean_, dtype=np.float32).reshape(-1)
     ts = np.asarray(tas_sc.std_, dtype=np.float32).reshape(-1)
     if tm.size != R:
         raise SystemExit(f"the run has {tm.size} regions, the cache {R}")
-    print(f"[setup] train {train} | test {args.test_scenarios} | readout MLP({args.hidden}), "
-          f"warming integrators {tuple(args.warming_taus)} yr", flush=True)
+    print(f"[setup] train {train} | test {args.test_scenarios} | readout MLP({hidden}), "
+          f"warming integrators {taus} yr", flush=True)
 
-    arrs = member_arrays(ssm, data, um, us, tm, ts)
+    arrs = member_arrays(ssm, data, um, us, tm, ts, old_ssm=old.ssm_encoder.ssm)
     for q in model.parameters():
         q.requires_grad_(False)
     for q in ssm.forced_readout.parameters():
@@ -270,8 +295,8 @@ def main():
     cfg_in = os.path.join(run, "config.txt")
     lines = open(cfg_in).read().splitlines() if os.path.exists(cfg_in) else []
     lines = [l for l in lines if not l.startswith(("forced_readout_hidden=", "warming_taus="))]
-    lines += [f"forced_readout_hidden={args.hidden}",
-              f"warming_taus={list(map(float, args.warming_taus))}",
+    lines += [f"forced_readout_hidden={hidden}",
+              f"warming_taus={list(taus)}",
               f"forced_readout_fitted_from={run}"]
     open(os.path.join(out, "config.txt"), "w").write("\n".join(lines) + "\n")
     with open(os.path.join(out, "train_scenarios.txt"), "w") as f:
