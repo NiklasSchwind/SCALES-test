@@ -4,13 +4,28 @@ causal GSAT Transformer instead of an SSM.
 
     GSAT path (annual, K, from the trajectory start)
         -> GSATEncoder (pre-trained, frozen by default)
-        -> base_y: annual forced response of normalised tas, pr  [B, Y, 2R]
-    month m of a window starting at trajectory month st reads year (st + m) // 12
+        -> baseline: forced response of normalised tas and pr, per calendar
+           month of every year (`encoder.monthly`, default) or per year
+    month m of a window starting at trajectory month st reads year
+    (st + m) // 12 and calendar month (st + m) % 12
 
-    DiT target (residual=True): x = field - base, the internal variability
+    DiT target (residual=True): x = (field - baseline) / sd[calendar month],
+    the internal variability, scaled per channel and calendar month
+    (`dit.residual_norm`; sd from the training data after stage 1)
     conditioning per month: c = MLP([P_b base, (P_h h), P_f mem(x_ctx), month])
     sampling: block by block (`context_len` months of context, `block_len`
-    generated), each block's context the previous output; base added back.
+    generated), each block's context the previous output; baseline added back.
+    Without a starting context the first window is generated from the
+    baseline alone (context_len + block_len months).
+
+Training context (as in the ScalesMesh DiT): each block's clean context is a
+random length from `dit.context_lengths` (default every whole year up to
+context_len), or none at all with probability `dit.p_no_context`; the rest of
+the window is generated and scored. With a fixed full context the DiT learns
+that the level of its context is the best predictor of what follows, and a
+free-running DiT then keeps its own offsets; with short or no context it has
+to get the level from the baseline. Validation and sampling use the full
+context (validation also reports the no-context loss).
 
 What is the same as `ssm_dit_model.annual_elbo_dit` with `--dit_residual
 --cond_no_u`: the DiT backbone (`DiT1D`, adaLN-Zero, one token per month,
@@ -29,9 +44,9 @@ state can be added with `cond: [baseline, hidden]`.
 import math
 import os
 
+import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from proto_scales.scales_dit.gsat_encoder import GSATEncoder
 from proto_scales.ssm_dit_model.dit import DiT1D
@@ -42,12 +57,40 @@ TIME_EMBED_SCALE = 1000.0       # flow time t in [0, 1] -> the DiT's timestep em
 COND_OPTIONS = ("baseline", "hidden")
 
 
+def _months(st, T, device):
+    """Trajectory months st .. st+T-1, [B, T]."""
+    return st.view(-1, 1).to(device) + torch.arange(T, device=device)
+
+
 def monthly(x_ann, st, T):
     """Annual [B, Y, C] -> monthly [B, T, C] for months st .. st+T-1 of the
     trajectory (st: [B] long). Years past the end reuse the last one."""
-    yi = (st.view(-1, 1) + torch.arange(T, device=x_ann.device)) // MONTHS
-    yi = yi.clamp(max=x_ann.shape[1] - 1)
+    yi = (_months(st, T, x_ann.device) // MONTHS).clamp(max=x_ann.shape[1] - 1)
     return torch.gather(x_ann, 1, yi.unsqueeze(-1).expand(-1, -1, x_ann.shape[-1]))
+
+
+def baseline_months(base, st, T):
+    """Baseline [B, Y, P, C] (P = 12 calendar months or 1 annual value) ->
+    [B, T, C] for months st .. st+T-1 of the trajectory."""
+    B, Y, P, C = base.shape
+    m = _months(st, T, base.device)
+    yi = (m // MONTHS).clamp(max=Y - 1)
+    pi = (m % MONTHS) if P == MONTHS else torch.zeros_like(m)
+    flat = base.reshape(B, Y * P, C)
+    return torch.gather(flat, 1, (yi * P + pi).unsqueeze(-1).expand(-1, -1, C))
+
+
+def context_choices(dc):
+    """Training context lengths (months), validated."""
+    cl = sorted({int(c) for c in dc.context_lengths}) or list(
+        range(MONTHS, dc.context_len + 1, MONTHS))
+    bad = [c for c in cl if not 0 < c <= dc.context_len]
+    if bad:
+        raise ValueError(f"dit.context_lengths must be in (0, context_len={dc.context_len}]; "
+                         f"got {bad}")
+    if not 0.0 <= dc.p_no_context < 1.0:
+        raise ValueError(f"dit.p_no_context must be in [0, 1), got {dc.p_no_context}")
+    return cl
 
 
 class Conditioning(nn.Module):
@@ -62,7 +105,8 @@ class Conditioning(nn.Module):
         self.use_h = "hidden" in dc.cond
         C = 2 * y_dim
         self.mem = MultiTimescaleMemory(tuple(dc.timescales_years), learnable=dc.learnable_timescales)
-        self.mem_proj = nn.Linear(C * self.mem.n_tau, dc.field_memory_rank)
+        self.mem_dim = C * self.mem.n_tau
+        self.mem_proj = nn.Linear(self.mem_dim, dc.field_memory_rank)
         self.month_embed = nn.Embedding(MONTHS, dc.month_embed_dim)
         in_dim = dc.field_memory_rank + dc.month_embed_dim
         if self.use_base:
@@ -76,10 +120,13 @@ class Conditioning(nn.Module):
 
     def forward(self, base, h, x_ctx, n_total, start_month):
         """base [B, n_total, C], h [B, n_total, H] or None, x_ctx [B, n_ctx, C]
-        (the context as the DiT sees it), start_month [B] long."""
+        (the context as the DiT sees it; n_ctx may be 0), start_month [B]."""
         B, n_ctx = x_ctx.shape[:2]
-        m = self.mem(x_ctx)                                      # completed years only
-        m = torch.cat([m, m[:, -1:].expand(B, n_total - n_ctx, -1)], dim=1)
+        if n_ctx == 0:
+            m = x_ctx.new_zeros(B, n_total, self.mem_dim)
+        else:
+            m = self.mem(x_ctx)                                  # completed years only
+            m = torch.cat([m, m[:, -1:].expand(B, n_total - n_ctx, -1)], dim=1)
         months = (start_month.view(-1, 1) + torch.arange(n_total, device=x_ctx.device)) % MONTHS
         parts = [self.mem_proj(m), self.month_embed(months)]
         if self.use_base:
@@ -110,7 +157,17 @@ class ScalesDiT(nn.Module):
         self.y_dim = y_dim
         self.C = 2 * y_dim
         self.context_len, self.block_len = dc.context_len, dc.block_len
+        self.window = dc.context_len + dc.block_len
+        self.context_lengths = context_choices(dc)
+        self.p_no_context = dc.p_no_context
         self.residual = dc.residual
+        self.residual_norm = dc.residual and dc.residual_norm
+        # std of the residual per calendar month and channel (set_residual_scale);
+        # ones = no scaling
+        self.register_buffer("res_sd", torch.ones(MONTHS, self.C))
+        # GSAT scaler (K <-> normalised u) for the SSM+DiT-compatible API
+        self.register_buffer("u_mean", torch.zeros(()))
+        self.register_buffer("u_std", torch.ones(()))
         self.n_flow_steps = dc.n_flow_steps
         self.ctx_offset_std = dc.ctx_offset_std
         self.freeze_encoder = ec.freeze
@@ -120,7 +177,7 @@ class ScalesDiT(nn.Module):
             for p in self.encoder.parameters():
                 p.requires_grad = False
         self.cond = Conditioning(dc, y_dim, encoder.h_dim)
-        self.dit = DiT1D(self.C, dc.cond_dim, dc.context_len + dc.block_len, hidden=dc.hidden,
+        self.dit = DiT1D(self.C, dc.cond_dim, self.window, hidden=dc.hidden,
                          depth=dc.depth, heads=dc.heads, mlp_ratio=dc.mlp_ratio,
                          dropout=dc.dropout)
 
@@ -131,12 +188,64 @@ class ScalesDiT(nn.Module):
         return self
 
     # ------------------------------------------------------------------
+    def _sd(self, st, T, device):
+        """res_sd for months st .. st+T-1: [B, T, C]."""
+        return self.res_sd[_months(st, T, device) % MONTHS]
+
+    def to_dit(self, field, base, st):
+        """Field -> what the DiT generates: the field, or the (scaled) residual."""
+        if not self.residual:
+            return field
+        x = field - base
+        return x / self._sd(st, x.shape[1], x.device) if self.residual_norm else x
+
+    def from_dit(self, x, base, st):
+        if not self.residual:
+            return x
+        if self.residual_norm:
+            x = x * self._sd(st, x.shape[1], x.device)
+        return x + base
+
+    @torch.no_grad()
+    def set_residual_scale(self, items, batch=16):
+        """res_sd from training trajectories (dicts with field [T, C], g [Y]):
+        the std of field - baseline per calendar month and channel."""
+        if not self.residual_norm:
+            return None
+        dev = self.res_sd.device
+        s1 = torch.zeros(MONTHS, self.C, dtype=torch.float64, device=dev)
+        s2, n = torch.zeros_like(s1), torch.zeros(MONTHS, 1, dtype=torch.float64, device=dev)
+        for i in range(0, len(items), batch):
+            for t in items[i:i + batch]:
+                f = torch.as_tensor(t["field"], device=dev)
+                g = torch.as_tensor(t["g"], dtype=torch.float32, device=dev)[None]
+                base = baseline_months(self.encoder(g)[0], torch.zeros(1, dtype=torch.long,
+                                                                       device=dev), f.shape[0])[0]
+                r = (f - base).double().view(-1, MONTHS, self.C)          # whole years
+                s1 += r.sum(0)
+                s2 += (r ** 2).sum(0)
+                n += r.shape[0]
+        mean = s1 / n
+        sd = (s2 / n - mean ** 2).clamp(min=1e-12).sqrt()
+        self.res_sd.copy_(sd.float())
+        return mean.float(), sd.float()
+
+    @property
+    def dit_residual(self):
+        return self.residual
+
+    def set_u_scaler(self, u_scaler):
+        """Store the GSAT StandardScaler (fitted on u [N, T, 1])."""
+        self.u_mean.fill_(float(np.asarray(u_scaler.mean_).reshape(-1)[0]))
+        self.u_std.fill_(float(np.asarray(u_scaler.std_).reshape(-1)[0]))
+
     def encode(self, g, st, T):
-        """Monthly baseline [B, T, C] and encoder state (or None)."""
+        """Monthly baseline [B, T, C] and encoder state (or None) for months
+        st .. st+T-1 of the trajectory."""
         ctx = torch.no_grad() if self.freeze_encoder else torch.enable_grad()
         with ctx:
             base_y, h_y = self.encoder(g)
-        base = monthly(base_y, st, T)
+        base = baseline_months(base_y, st, T)
         h = monthly(h_y, st, T) if self.cond.use_h else None
         return base, h
 
@@ -150,19 +259,27 @@ class ScalesDiT(nn.Module):
     def n_blocks(self, n_fut):
         return max(1, math.ceil(n_fut / self.block_len))
 
-    def _mask(self, B, n_total, device):
+    def draw_context(self):
+        """Training context length (months) for one block."""
+        if torch.rand(()) < self.p_no_context:
+            return 0
+        return self.context_lengths[int(torch.randint(len(self.context_lengths), ()))]
+
+    @staticmethod
+    def _mask(B, n_total, n_ctx, device):
         mask = torch.zeros(B, n_total, 1, device=device)
-        mask[:, :self.context_len] = 1.0
+        mask[:, :n_ctx] = 1.0
         return mask
 
     # ------------------------------------------------------------------
     def forward(self, *args, **kwargs):
         return self.loss(*args, **kwargs)
 
-    def flow_loss(self, x_win, base_win, h_win, start_month, t=None):
+    def flow_loss(self, x_win, base_win, h_win, start_month, n_ctx, t=None):
+        """Flow matching on one window: the first n_ctx months are clean
+        context, the rest is generated and scored."""
         B, n_total, _ = x_win.shape
-        n_ctx = self.context_len
-        if self.training and self.ctx_offset_std > 0:
+        if self.training and self.ctx_offset_std > 0 and n_ctx > 0:
             # constant offset per sample and channel on the context only: the
             # level of the context stops being a reliable predictor, so a
             # free-running DiT does not carry its own offsets forward
@@ -170,7 +287,7 @@ class ScalesDiT(nn.Module):
             shift = s * torch.randn(B, 1, self.C, device=x_win.device)
             x_win = torch.cat([x_win[:, :n_ctx] + shift, x_win[:, n_ctx:]], dim=1)
         cond = self.cond(base_win, h_win, x_win[:, :n_ctx], n_total, start_month)
-        mask = self._mask(B, n_total, x_win.device)
+        mask = self._mask(B, n_total, n_ctx, x_win.device)
         if t is None:
             t = torch.rand(B, device=x_win.device)
         x1 = torch.randn_like(x_win)
@@ -180,17 +297,21 @@ class ScalesDiT(nn.Module):
         gen = 1.0 - mask
         return (((pred - (x1 - x_win)) ** 2) * gen).sum() / (gen.sum() * self.C)
 
-    def loss(self, field, g, st, block_idx=(0,), t=None, return_parts=False):
+    def loss(self, field, g, st, block_idx=(0,), t=None, n_ctx=None, return_parts=False):
+        """Mean flow loss over the blocks in `block_idx`. Context per block:
+        random (training) or `n_ctx` / context_len (evaluation, or when given)."""
         B, W, _ = field.shape
         n_fut = W - self.context_len
         base, h = self.encode(g, st, W)
-        x = field - base if self.residual else field
+        x = self.to_dit(field, base, st)
         terms, parts = [], {}
         for b in block_idx:
             w0, bs, nb = self.block_bounds(int(b), n_fut)
             win = slice(w0, bs + nb)
+            L = n_ctx if n_ctx is not None else (
+                self.draw_context() if self.training else self.context_len)
             d = self.flow_loss(x[:, win], base[:, win], None if h is None else h[:, win],
-                               (st + w0) % MONTHS, t)
+                               (st + w0) % MONTHS, L, t)
             terms.append(d)
             parts[f"flow_blk{int(b)}"] = d.detach()
         total = torch.stack(terms).mean()
@@ -204,11 +325,11 @@ class ScalesDiT(nn.Module):
 
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def _sample_window(self, cond, x_ctx, n_block, n_steps, generator):
+    def _sample_window(self, cond, x_ctx, n_gen, n_steps, generator):
         B, n_ctx, _ = x_ctx.shape
-        n_total = n_ctx + n_block
-        mask = self._mask(B, n_total, x_ctx.device)
-        obs = F.pad(x_ctx, (0, 0, 0, n_block))
+        n_total = n_ctx + n_gen
+        mask = self._mask(B, n_total, n_ctx, x_ctx.device)
+        obs = torch.cat([x_ctx, x_ctx.new_zeros(B, n_gen, self.C)], dim=1)
         x = torch.randn(B, n_total, self.C, device=x_ctx.device, generator=generator)
         x = mask * obs + (1.0 - mask) * x
         ts = torch.linspace(1.0, 0.0, n_steps + 1, device=x_ctx.device)
@@ -220,46 +341,131 @@ class ScalesDiT(nn.Module):
 
     @torch.no_grad()
     def sample(self, field_ctx, g, ctx_start, n_fut, n_steps=None, generator=None,
-               return_baseline=False):
+               return_baseline=False, field_fut_true=None):
         """
-        field_ctx [B, L, 2R] normalised, L >= context_len: the months before the
-        forecast start (only the last context_len are used); ctx_start [B] or
-        int: trajectory month of field_ctx[:, 0]; g [B, Y] annual GSAT (K) from
-        the trajectory start through the end of the forecast; n_fut months.
-        Returns the generated field [B, n_fut, 2R] (normalised), plus the
-        monthly baseline over the forecast with `return_baseline`.
+        field_ctx [B, L, 2R] normalised: the months before the forecast start
+        (the last context_len are used), or None / L = 0 to start from the
+        baseline alone. ctx_start [B] or int: trajectory month of
+        field_ctx[:, 0] (with no context: of the first forecast month).
+        g [B, Y] annual GSAT (K) from the trajectory start through the end of
+        the forecast; n_fut months. `field_fut_true` [B, n_fut, 2R]: teacher
+        forcing, every block's context is the true field instead of the
+        generated one (diagnostic). Returns the generated field
+        [B, n_fut, 2R] (normalised), plus the monthly baseline over the
+        forecast with `return_baseline`.
         """
-        B, L, _ = field_ctx.shape
-        dev = field_ctx.device
-        if L < self.context_len:
-            raise ValueError(f"need >= {self.context_len} months of context, got {L}")
-        st = torch.as_tensor(ctx_start, device=dev).long().expand(B) + (L - self.context_len)
-        need_y = int((st.max() + self.context_len + n_fut - 1) // MONTHS) + 1
+        B = g.shape[0]
+        dev = g.device
+        L = 0 if field_ctx is None else field_ctx.shape[1]
+        n_c0 = min(L, self.context_len)
+        s0 = torch.as_tensor(ctx_start, device=dev).long().expand(B) + (L - n_c0)
+        need_y = int((s0.max() + n_c0 + n_fut - 1) // MONTHS) + 1
         if g.shape[1] < need_y:
             raise ValueError(f"g covers {g.shape[1]} yr, the forecast needs {need_y}")
         n_steps = self.n_flow_steps if n_steps is None else int(n_steps)
-        T = self.context_len + n_fut
-        base, h = self.encode(g, st, T)
-        ctx = field_ctx[:, -self.context_len:]
-        hist = ctx - base[:, :self.context_len] if self.residual else ctx
-        done = 0
-        while done < n_fut:
-            w0, bs, nb = self.block_bounds(done // self.block_len, n_fut)
-            win = slice(w0, bs + nb)
+        base, h = self.encode(g, s0, n_c0 + n_fut)
+        hist = base.new_zeros(B, 0, self.C)
+        if n_c0:
+            hist = self.to_dit(field_ctx[:, -n_c0:].to(dev), base[:, :n_c0], s0)
+        true = None
+        if field_fut_true is not None:
+            true = torch.cat([hist, self.to_dit(field_fut_true[:, :n_fut].to(dev),
+                                                base[:, n_c0:], s0 + n_c0)], dim=1)
+        while hist.shape[1] < n_c0 + n_fut:
+            have = hist.shape[1]
+            n_c = min(self.context_len, have)
+            n_gen = min(self.window - n_c, n_c0 + n_fut - have) if n_c == 0 else min(
+                self.block_len, n_c0 + n_fut - have)
+            w0 = have - n_c
+            win = slice(w0, have + n_gen)
+            ctx = (hist if true is None else true)[:, w0:have]
             cond = self.cond(base[:, win], None if h is None else h[:, win],
-                             hist[:, w0:bs], self.context_len + nb, (st + w0) % MONTHS)
-            hist = torch.cat([hist, self._sample_window(cond, hist[:, w0:bs], nb, n_steps,
+                             ctx, n_c + n_gen, (s0 + w0) % MONTHS)
+            hist = torch.cat([hist, self._sample_window(cond, ctx, n_gen, n_steps,
                                                         generator)], dim=1)
-            done += nb
-        fut = hist[:, self.context_len:]
-        if self.residual:
-            fut = fut + base[:, self.context_len:]
-        return (fut, base[:, self.context_len:]) if return_baseline else fut
+        fut = self.from_dit(hist[:, n_c0:], base[:, n_c0:], s0 + n_c0)
+        return (fut, base[:, n_c0:]) if return_baseline else fut
+
+    # ------------------------------------------------------------------
+    # SSM+DiT-compatible inference API (annual_elbo_dit.AnnualELBOOutpaintingDiT)
+    # ------------------------------------------------------------------
+    def gsat_path(self, u_pre, u_ctx, u_fut, start_month=0):
+        """
+        Normalised monthly u (u_pre optional, u_ctx, u_fut; [B, T, 1]) -> annual
+        GSAT in K [B, Y] and the trajectory month of u_ctx[:, 0] [B].
+
+        The encoder was trained on calendar years from the trajectory start, so
+        the series is left-padded with its first value up to a January
+        (`start_month` = calendar month of u_ctx[:, 0]; padding with a constant
+        is the same as starting the path there) and right-padded with its last
+        value to whole years. Give `u_pre` back to the trajectory start
+        whenever you have it: the encoder reads the path from where it begins.
+        """
+        u = torch.cat([x for x in (u_pre, u_ctx, u_fut) if x is not None], dim=1)[..., 0]
+        u = u * self.u_std + self.u_mean
+        B = u.shape[0]
+        P = 0 if u_pre is None else u_pre.shape[1]
+        sm = torch.as_tensor(start_month).reshape(-1).long()
+        if sm.numel() > 1 and not torch.all(sm == sm[0]):
+            raise ValueError("start_month must be the same for the whole batch")
+        pad = (int(sm[0]) - P) % MONTHS
+        tail = (-(pad + u.shape[1])) % MONTHS
+        u = torch.cat([u[:, :1].expand(B, pad), u, u[:, -1:].expand(B, tail)], dim=1)
+        g = u.view(B, -1, MONTHS).mean(-1)
+        return g, torch.full((B,), pad + P, dtype=torch.long, device=u.device)
 
     @torch.no_grad()
-    def forced(self, g):
-        """Annual forced response [B, Y, 2R] (normalised) of GSAT paths g [B, Y]."""
-        return self.encoder(g)[0]
+    def sample_blocks(self, tas_ctx, pr_ctx, u_ctx, u_fut, start_month=0,
+                      n_steps=None, generator=None,
+                      tas_fut_true=None, pr_fut_true=None, return_baseline=False,
+                      enc_months=None, u_pre=None):
+        """
+        Same call and return as `AnnualELBOOutpaintingDiT.sample_blocks`: all
+        inputs normalised with the run's scalers (y/pr/u_scaler.out), u monthly
+        and aligned with the field (u_ctx with tas_ctx, u_fut with the
+        forecast), `u_pre` the GSAT before u_ctx (back to the trajectory start),
+        `start_month` the calendar month of tas_ctx[:, 0]. The DiT reads the
+        last `context_len` months of the history (a 0-month history starts
+        from the baseline alone). `enc_months` is accepted and ignored: there
+        is no field encoder. Teacher forcing with tas_fut_true / pr_fut_true.
+        Returns (tas, pr[, tas_base, pr_base]), each [B, len(u_fut), y_dim];
+        the baseline is the monthly forced response.
+        """
+        g, st = self.gsat_path(u_pre, u_ctx, u_fut, start_month)
+        field_ctx = torch.cat([tas_ctx, pr_ctx], dim=-1)
+        true = None if tas_fut_true is None else torch.cat([tas_fut_true, pr_fut_true], dim=-1)
+        H = u_fut.shape[1]
+        fut, base = self.sample(field_ctx, g, st, H, n_steps=n_steps, generator=generator,
+                                return_baseline=True, field_fut_true=true)
+        R = self.y_dim
+        res = (fut[..., :R], fut[..., R:])
+        return res + (base[..., :R], base[..., R:]) if return_baseline else res
+
+    @torch.no_grad()
+    def ssm_mean(self, tas_hist, pr_hist, u_hist, u_fut, enc_months=None, u_pre=None,
+                 start_month=None):
+        """
+        Same call and return as `AnnualELBOOutpaintingDiT.ssm_mean`: the
+        forced response (here: the GSAT encoder's baseline) as annual means over
+        u_fut, (tas, pr) each [B, Y_fut, y_dim]. Deterministic. `start_month`
+        (calendar month of u_hist[:, 0]) defaults to the one implied by u_pre
+        starting in January, or January without u_pre.
+        """
+        if start_month is None:
+            start_month = 0 if u_pre is None else u_pre.shape[1] % MONTHS
+        g, st = self.gsat_path(u_pre, u_hist, u_fut, start_month)
+        H = u_fut.shape[1]
+        base, _ = self.encode(g, st + u_hist.shape[1], H)
+        Y = H // MONTHS
+        ann = base[:, :Y * MONTHS].reshape(base.shape[0], Y, MONTHS, self.C).mean(2)
+        return ann[..., :self.y_dim], ann[..., self.y_dim:]
+
+    @torch.no_grad()
+    def forced(self, g, annual=True):
+        """Forced response of GSAT paths g [B, Y] (normalised): [B, Y, C]
+        annual means, or [B, Y, P, C] per calendar month with annual=False."""
+        base = self.encoder(g)[0]
+        return base.mean(2) if annual else base
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -267,6 +473,41 @@ def build_model(cfg, y_dim, encoder=None):
     if encoder is None:
         encoder = GSATEncoder.from_config(cfg.encoder, 2 * y_dim)
     return ScalesDiT(cfg, encoder, y_dim)
+
+
+def load_scales_dit_annual(run_dir, y_dim=None, u_dim=1, device="gpu", ema=True,
+                          checkpoint=None, **_):
+    """
+    Same signature, checkpoint selection and return as
+    `annual_elbo_dit.load_elbo_dit_annual`: checkpoint None/"latest" -> the
+    highest epoch in run_dir/checkpoints, else model_out; "model_out" or an
+    epoch number explicitly; `ema` picks the weights of an epoch checkpoint.
+    y_dim and u_dim are checked against the run. Returns (model, tas_scaler,
+    pr_scaler, u_scaler), model in eval mode.
+    """
+    import glob
+    import re
+    from proto_scales.ssm_model.scales_ssm import StandardScaler
+
+    if device in ("gpu", "cuda"):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if checkpoint in (None, "latest"):
+        eps = [int(re.search(r"epoch(\d+)", f).group(1)) for f in
+               glob.glob(os.path.join(run_dir, "checkpoints", "scales_dit_epoch*.pt"))]
+        checkpoint = max(eps) if eps else None
+    elif checkpoint == "model_out":
+        checkpoint = None
+    model, tas_sc, pr_sc, regions, _ = load_scales_dit(run_dir, device, checkpoint, ema)
+    if y_dim is not None and int(y_dim) != len(regions):
+        raise ValueError(f"y_dim {y_dim} != {len(regions)} regions of the run")
+    if int(u_dim) != 1:
+        raise ValueError("scales_dit reads one forcing (GSAT): u_dim must be 1")
+    u_path = os.path.join(run_dir, "u_scaler.out")
+    if not os.path.exists(u_path):
+        raise FileNotFoundError(f"{u_path} missing: run trained before the u scaler was saved")
+    u_sc = StandardScaler.from_file(u_path)
+    model.set_u_scaler(u_sc)
+    return model, tas_sc, pr_sc, u_sc
 
 
 def load_scales_dit(run_dir, device="cpu", checkpoint=None, ema=True):

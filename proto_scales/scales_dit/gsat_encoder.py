@@ -3,8 +3,9 @@ GSAT encoder: the causal Transformer of the comparative study
 (ssm_dit_model/gsat_history_nn.py, kind "transformer"), as a torch module that
 maps the annual GSAT path from the trajectory start to
 
-    base [B, Y, 2R]  the annual forced response of normalised tas and pr
-                     (the DiT's baseline), and
+    base [B, Y, P, 2R]  the forced response of normalised tas and pr (the
+                     DiT's baseline): per calendar month (P = 12, `monthly`)
+                     or per year (P = 1), and
     h    [B, Y, H]   the Transformer state (optional DiT conditioning).
 
 Same architecture: per-year summary features of the path (g, 10-yr mean, 10-
@@ -17,7 +18,9 @@ ensemble; the baseline is their mean.
 Pre-training (`pretrain`) follows `NNResponse.fit`: MSE over all outputs,
 members drawn with equal total weight per scenario, AdamW, cosine decay,
 gradient clipping 1, early stopping on the held-out members. Differences from
-the study: it fits tas AND pr, in normalised units (the study: tas in K).
+the study: it fits tas AND pr, in normalised units (the study: tas in K), and with `monthly` the targets are the 12 monthly
+values of each year (the forced change of the seasonal cycle), not annual
+means.
 """
 
 import time
@@ -72,17 +75,20 @@ class GSATTransformer(nn.Module):
 
 
 class GSATEncoder(nn.Module):
-    """Ensemble of `GSATTransformer`s over standardised summary features."""
+    """Ensemble of `GSATTransformer`s over standardised summary features.
+    `n_channels` outputs per year, or per calendar month with `monthly`."""
 
-    def __init__(self, n_out, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0,
-                 clock=(), seeds=3):
+    def __init__(self, n_channels, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0,
+                 clock=(), seeds=3, monthly=False):
         super().__init__()
         bad = set(clock) - set(CLOCK_FEATS)
         if bad:
             raise ValueError(f"unknown clock features {bad}; choose from {CLOCK_FEATS}")
         self.clock = tuple(clock)
         self.n_feat = N_BASE_FEATS + len(self.clock)
-        self.n_out = n_out
+        self.n_channels = n_channels
+        self.periods = 12 if monthly else 1
+        n_out = self.n_out = n_channels * self.periods
         self.h_dim = hidden * seeds
         self.nets = nn.ModuleList([
             GSATTransformer(self.n_feat, n_out, hidden, layers, heads, ff_mult, dropout)
@@ -91,9 +97,9 @@ class GSATEncoder(nn.Module):
         self.register_buffer("feat_sd", torch.ones(self.n_feat))
 
     @classmethod
-    def from_config(cls, ec, n_out):
-        return cls(n_out, ec.hidden, ec.layers, ec.heads, ec.ff_mult, ec.dropout,
-                   tuple(ec.clock), ec.seeds)
+    def from_config(cls, ec, n_channels):
+        return cls(n_channels, ec.hidden, ec.layers, ec.heads, ec.ff_mult, ec.dropout,
+                   tuple(ec.clock), ec.seeds, ec.monthly)
 
     def features(self, g):
         x = summary_features(g.to(self.feat_mu.dtype), self.clock)
@@ -108,11 +114,13 @@ class GSATEncoder(nn.Module):
             self.feat_sd.copy_(x.std(0) + 1e-6)
 
     def forward(self, g):
-        """g [B, Y] annual GSAT in K from the trajectory start -> (base [B, Y, n_out]
-        mean over seeds, h [B, Y, h_dim] states of all seeds)."""
+        """g [B, Y] annual GSAT in K from the trajectory start -> (base
+        [B, Y, periods, n_channels] mean over seeds, h [B, Y, h_dim] states of
+        all seeds)."""
         x = self.features(g)
         outs, hs = zip(*(net(x) for net in self.nets))
-        return torch.stack(outs).mean(0), torch.cat(hs, dim=-1)
+        base = torch.stack(outs).mean(0)
+        return base.view(*base.shape[:2], self.periods, self.n_channels), torch.cat(hs, dim=-1)
 
 
 def _pad(arrs, fill=0.0):
@@ -123,21 +131,29 @@ def _pad(arrs, fill=0.0):
     return torch.from_numpy(out)
 
 
-def pretrain(ec, train, val, n_out, device="cpu", verbose=True):
+def pretrain(ec, train, val, n_channels, device="cpu", verbose=True):
     """
-    Stage 1. `train`, `val`: lists of dicts with g [Y] (K), field [12 Y, n_out]
-    (normalised), scenario. Fits each seed on annual means of the field, early
+    Stage 1. `train`, `val`: lists of dicts with g [Y] (K), field [12 Y,
+    n_channels] (normalised), scenario. Fits each seed on the annual means of
+    the field, or with `ec.monthly` on its 12 monthly values per year; early
     stopping on `val`. Returns a GSATEncoder in eval mode.
     """
     from proto_scales.scales_dit.data import annual, scenario_weights
 
-    enc = GSATEncoder.from_config(ec, n_out)
+    enc = GSATEncoder.from_config(ec, n_channels)
+    n_out = enc.n_out
+
+    def target(f):
+        if enc.periods == 1:
+            return annual(f)
+        Y = f.shape[0] // 12
+        return f[:12 * Y].reshape(Y, 12 * f.shape[1])
     enc.set_feature_stats([t["g"] for t in train])
     enc.to(device)
 
     def tensors(items):
         G = _pad([t["g"] for t in items]).to(device)
-        T = _pad([annual(t["field"]) for t in items]).to(device)
+        T = _pad([target(t["field"]) for t in items]).to(device)
         M = _pad([np.ones(len(t["g"])) for t in items]).to(device)
         return G, T, M
 
@@ -150,7 +166,8 @@ def pretrain(ec, train, val, n_out, device="cpu", verbose=True):
     if verbose:
         print(f"[encoder] {len(set(t['scenario'] for t in train))} scenarios, {len(train)} "
               f"train / {len(val)} held-out members, {enc.n_feat} features "
-              f"(clock {list(enc.clock) or 'none'}) -> {n_out} outputs, padded to "
+              f"(clock {list(enc.clock) or 'none'}) -> {n_channels} channels x "
+              f"{'12 months' if enc.periods == 12 else '1 annual mean'}, padded to "
               f"{Gt.shape[1]} yr; {ec.seeds} seeds x {ec.steps} steps, batch {ec.batch}, "
               f"lr {ec.lr}", flush=True)
 
@@ -201,7 +218,7 @@ def pretrain(ec, train, val, n_out, device="cpu", verbose=True):
     enc.eval()
     if val and verbose:
         with torch.no_grad():
-            r2 = ((enc(Gv)[0] - Tv) ** 2).mean(-1)
+            r2 = ((enc(Gv)[0].flatten(2) - Tv) ** 2).mean(-1)
             print(f"[encoder] ensemble held-out RMSE "
                   f"{float(((r2 * Mv).sum() / Mv.sum()).sqrt()):.3f} (normalised units)")
     return enc

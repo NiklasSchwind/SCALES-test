@@ -1,0 +1,86 @@
+# scales_dit defaults (same as config.py). Copy and edit for a run; keys left
+# out keep their defaults. Overrides on the command line: --set section.key=value
+data:
+  esm: ACCESS-ESM1-5
+  cluster: IIASA
+  path: null
+  scenarios:
+  - ssp585
+  - esm-1pct-brch-1000pgc-from-025
+  - esm-1pct-brch-750pgc-from-025
+  - esm-1pct-brch-2000pgc-from-025
+  - ssp460
+  - ssp245
+  - ssp534-over
+  - abrupt-4xco2
+  - flat10-cdr-from-025
+  - flat10-zec-from-025
+  - flat10-from-025
+  - ssp370
+  add_scenarios: []
+  rm_scenarios: []
+  max_members: null
+  cache: null
+encoder:
+  hidden: 64
+  layers: 2
+  heads: 4
+  ff_mult: 2
+  dropout: 0.0
+  clock: []
+  monthly: true
+  seeds: 3
+  steps: 1500
+  lr: 0.003
+  weight_decay: 0.0001
+  batch: 32
+  val_every: 50
+  log_every: 100
+  grad_clip: 1.0
+  freeze: true
+  finetune_weight: 1.0
+  weights: null
+dit:
+  residual: true
+  cond:
+  - baseline
+  baseline_rank: 32
+  hidden_rank: 32
+  field_memory_rank: 32
+  timescales_years:
+  - 1.0
+  - 5.0
+  - 20.0
+  learnable_timescales: true
+  month_embed_dim: 32
+  cond_dim: 256
+  hidden: 192
+  depth: 4
+  heads: 6
+  mlp_ratio: 4.0
+  dropout: 0.1
+  context_len: 120
+  context_lengths: []
+  p_no_context: 0.2
+  block_len: 120
+  n_flow_steps: 50
+  ctx_offset_std: 0.2
+  residual_norm: true
+train:
+  horizon: 1200
+  blocks_per_step: 2
+  stride: 7
+  batch_size: 8
+  epochs: 400
+  lr: 0.0001
+  weight_decay: 0.0001
+  warmup_steps: 500
+  grad_clip: 1.0
+  ema_decay: 0.999
+  scenario_balance: true
+  ckpt_every: 10
+  log_every: 100
+  seed: 0
+  out_root: outputs_scales_dit
+  tag: ''
+  weights: null

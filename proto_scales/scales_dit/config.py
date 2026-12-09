@@ -17,7 +17,9 @@ dit      the DiT settings of the current SSM+DiT runs (2026-12-09): residual
          around the baseline, no GSAT in the DiT conditioning, hidden 192,
          depth 4, heads 6, cond_dim 256, dropout 0.1, context and block 120
          months, 2 blocks per step over a 1200-month horizon,
-         ctx_offset_std 0.2, field memory rank 32, baseline rank 32.
+         ctx_offset_std 0.2, field memory rank 32, baseline rank 32. Plus,
+         from the ScalesMesh DiT: random context lengths (1-10 yr) and 20%
+         of training blocks without context; and a monthly baseline.
 train    400 epochs, batch 8, lr 1e-4, weight decay 1e-4, 500 warm-up steps,
          EMA 0.999, stride 7.
 """
@@ -71,6 +73,9 @@ class EncoderConfig:
     ff_mult: int = 2                          # feed-forward width = ff_mult * hidden
     dropout: float = 0.0
     clock: List[str] = field(default_factory=list)   # subset of ["t", "cum", "mean"]
+    # one baseline per calendar month (12 per year) instead of one per year:
+    # the seasonal pattern of the forced change is then the encoder's, not the DiT's
+    monthly: bool = True
     seeds: int = 3                            # ensemble; the baseline is the mean
     # stage 1 (pre-training on annual ensemble means, as in the study)
     steps: int = 1500
@@ -102,10 +107,24 @@ class DiTConfig:
     heads: int = 6
     mlp_ratio: float = 4.0
     dropout: float = 0.1
-    context_len: int = 120                    # months
+    context_len: int = 120                    # months (the most the DiT reads)
+    # training: each block's clean context is a random length from
+    # context_lengths (months; empty = every whole year up to context_len),
+    # or none at all with probability p_no_context. As in the ScalesMesh DiT:
+    # the DiT cannot rely on the level of its context, and learns to start
+    # from the baseline alone. Validation and sampling use context_len.
+    context_lengths: List[int] = field(default_factory=list)
+    p_no_context: float = 0.2
     block_len: int = 120                      # months
     n_flow_steps: int = 50
-    ctx_offset_std: float = 0.2               # normalised units, context only
+    ctx_offset_std: float = 0.2               # DiT units (see residual_norm), context only
+    # residual mode: divide the residual by its std per channel and calendar
+    # month (training data, after stage 1), as the ScalesMesh DiT standardised
+    # per channel and month. The fields keep their seasonal cycle, so the
+    # per-region scaler's std is mostly seasonal amplitude and the residual
+    # (internal variability) would otherwise be a small fraction of the DiT's
+    # unit scale, smallest where the seasonal cycle is largest.
+    residual_norm: bool = True
 
 
 @dataclass

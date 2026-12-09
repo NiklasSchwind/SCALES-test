@@ -82,15 +82,15 @@ def check_scalers(src_dir, run_dir):
                   "normalised units (different data, scenarios or split)")
 
 
-def stage1(cfg, tr_items, va_items, n_out, run_dir, device, is_main, distributed):
+def stage1(cfg, tr_items, va_items, n_channels, run_dir, device, is_main, distributed):
     """Pre-train (main rank) or load the GSAT encoder; every rank returns it."""
     path = cfg.encoder.weights or os.path.join(run_dir, "encoder.pt")
     if cfg.encoder.weights is None and is_main:
-        enc = pretrain(cfg.encoder, tr_items, va_items, n_out, device=device)
+        enc = pretrain(cfg.encoder, tr_items, va_items, n_channels, device=device)
         torch.save(enc.state_dict(), path)
         print(f"[encoder] saved {path}")
     barrier(distributed)
-    enc = GSATEncoder.from_config(cfg.encoder, n_out)
+    enc = GSATEncoder.from_config(cfg.encoder, n_channels)
     enc.load_state_dict(torch.load(path, map_location="cpu"))
     if cfg.encoder.weights is not None and is_main:
         print(f"[encoder] loaded {path} (stage 1 skipped)")
@@ -126,7 +126,7 @@ def main():
     # ---- data --------------------------------------------------------------
     members, regions = load_members(cfg.data)
     train_m, val_m = split_members(members)
-    tas_sc, pr_sc = fit_scalers(train_m)
+    tas_sc, pr_sc, u_sc = fit_scalers(train_m)
     tr_items, va_items = prepare(train_m, tas_sc, pr_sc), prepare(val_m, tas_sc, pr_sc)
     R = len(regions)
     if is_main:
@@ -136,6 +136,7 @@ def main():
             f.write("\n".join(regions))
         tas_sc.save(os.path.join(run_dir, "y_scaler.out"))
         pr_sc.save(os.path.join(run_dir, "pr_scaler.out"))
+        u_sc.save(os.path.join(run_dir, "u_scaler.out"))
         print(f"[data] {cfg.data.data_path()} | {R} regions | " + ", ".join(
             f"{s} {len(train_m[s])}+{len(val_m.get(s, []))}" for s in members)
             + " (train + held-out members)")
@@ -160,6 +161,14 @@ def main():
     val_dl = DataLoader(val_ds, batch_size=tc.batch_size) if val_ds and len(val_ds) else None
 
     raw = build_model(cfg, R, encoder).to(device)
+    raw.set_u_scaler(u_sc)
+    stats = raw.set_residual_scale(tr_items)
+    if is_main and stats is not None:
+        mean, sd = (x.cpu().numpy() for x in stats)
+        print(f"[model] residual scaled per channel and calendar month: std (normalised "
+              f"units) tas median {np.median(sd[:, :R]):.3f} [{sd[:, :R].min():.3f}, "
+              f"{sd[:, :R].max():.3f}], pr median {np.median(sd[:, R:]):.3f}; mean |residual| "
+              f"median {np.median(np.abs(mean)):.3f} (should be ~0 with a monthly baseline)")
     if tc.weights:
         sd = torch.load(tc.weights, map_location="cpu")
         if isinstance(sd, dict) and "ema" in sd:          # an epoch checkpoint
@@ -184,6 +193,10 @@ def main():
               f"conditioning {dc.cond} + field memory + month | hidden {dc.hidden}, depth "
               f"{dc.depth}, heads {dc.heads}, dropout {dc.dropout}, ctx_offset_std "
               f"{dc.ctx_offset_std} | {n_blocks} blocks per window, {bps} per step")
+        cl = raw.context_lengths
+        print(f"[model] baseline {'per calendar month' if cfg.encoder.monthly else 'annual'} | "
+              f"training context {cl[0] // 12}-{cl[-1] // 12} yr ({len(cl)} lengths), none "
+              f"with p {dc.p_no_context}; validation and sampling {dc.context_len // 12} yr")
         print(f"[model] params {n_par:,} | trainable {n_tr:,}")
 
     model = DDP(raw, **({"device_ids": [rank], "output_device": rank}
@@ -242,6 +255,7 @@ def main():
             shadow = ema.shadow
             shadow.eval()
             vals, per = [], {f"flow_blk{b}": [] for b in val_blocks}
+            per["no_ctx"] = []
             with torch.no_grad():
                 for field, gg, st in val_dl:
                     field, gg, st = field.to(device), gg.to(device), st.to(device)
@@ -249,8 +263,12 @@ def main():
                     v, pp = shadow.loss(field, gg, st, block_idx=val_blocks, t=t,
                                         return_parts=True)
                     vals.append(v.item())
-                    for k in per:
-                        per[k].append(float(pp[k]))
+                    for b in val_blocks:
+                        per[f"flow_blk{b}"].append(float(pp[f"flow_blk{b}"]))
+                    if dc.p_no_context > 0:
+                        # first block generated from the baseline alone (not used for selection)
+                        per["no_ctx"].append(float(shadow.loss(field, gg, st, block_idx=[0], t=t,
+                                                               n_ctx=0)))
             va = float(np.mean(vals))
         if is_main:
             blk = "".join(f" | {k} {np.mean(v):.4f}" for k, v in per.items() if v)

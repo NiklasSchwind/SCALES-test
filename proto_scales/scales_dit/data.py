@@ -80,11 +80,15 @@ def split_members(members):
 
 
 def fit_scalers(train):
-    """Per-region StandardScalers for tas and pr over all training months."""
+    """StandardScalers over all training months: per region for tas and pr,
+    and for GSAT (u). The u scaler is only for the SSM+DiT-compatible
+    inference API (`sample_blocks` takes normalised u); the model itself
+    reads GSAT in K."""
     ms = [m for v in train.values() for m in v]
     tas = np.concatenate([m["tas"] for m in ms])[None]
     pr = np.concatenate([m["pr"] for m in ms])[None]
-    return StandardScaler().fit(tas), StandardScaler().fit(pr)
+    u = np.concatenate([m["u"] for m in ms])[None]
+    return StandardScaler().fit(tas), StandardScaler().fit(pr), StandardScaler().fit(u)
 
 
 def annual(x):

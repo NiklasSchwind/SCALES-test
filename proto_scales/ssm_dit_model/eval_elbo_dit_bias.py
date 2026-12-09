@@ -74,6 +74,7 @@ import pandas as pd
 import torch
 
 from proto_scales.ssm_dit_model.annual_elbo_dit import load_elbo_dit_annual
+from proto_scales.scales_dit.model import load_scales_dit_annual
 from proto_scales.ssm_dit_model.annual_ssm import to_annual
 from proto_scales.ssm_dit_model.ens_mean_bias import ensemble_mean_bias
 from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
@@ -185,20 +186,30 @@ def main():
     trajs = trajs[:args.max_trajs]
     R = trajs[0]["tas"].shape[1]
 
-    model, tas_sc, pr_sc, u_sc = load_elbo_dit_annual(
+    # a scales_dit run (GSAT Transformer baseline, no SSM) has the same API
+    is_scales_dit = os.path.exists(os.path.join(args.run_dir, "config.yaml"))
+    loader = load_scales_dit_annual if is_scales_dit else load_elbo_dit_annual
+    model, tas_sc, pr_sc, u_sc = loader(
         args.run_dir, R, u_dim=1, device=args.device,
         ema=not args.raw_weights, checkpoint=ckpt)
     scalers = {"tas": tas_sc, "pr": pr_sc}
     dev = next(model.parameters()).device
-    ssm = model.ssm_encoder.ssm
-    has_pr_head = bool(getattr(ssm, "pr_emission", False))
     n_ctx = model.context_len
     ctx_yr = n_ctx // MONTHS
     block_yr = model.block_len // MONTHS
-    enc_yr = getattr(model, "enc_context_len", n_ctx) // MONTHS
-    print(f"[model] DiT context {ctx_yr} yr | encoder context {enc_yr} yr | "
-          f"block {block_yr} yr | "
-          f"enc_window_years {int(ssm.enc_window_years)} | device {dev} | "
+    if is_scales_dit:
+        # no field encoder: the "(full)" read would repeat the same forecast
+        has_pr_head, enc_desc = True, "no field encoder; 'SSM emit' = GSAT-encoder baseline"
+        args.no_full_history = True
+        enc_yr = ctx_yr                     # history passed = the DiT context; u_pre the rest
+    else:
+        ssm = model.ssm_encoder.ssm
+        has_pr_head = bool(getattr(ssm, "pr_emission", False))
+        enc_yr = getattr(model, "enc_context_len", n_ctx) // MONTHS
+        enc_desc = (f"encoder context {enc_yr} yr | enc_window_years "
+                    f"{int(ssm.enc_window_years)}")
+    print(f"[model] {'scales_dit' if is_scales_dit else 'SSM+DiT'} | DiT context {ctx_yr} yr | "
+          f"{enc_desc} | block {block_yr} yr | device {dev} | "
           f"flow steps {args.n_steps or model.n_flow_steps}"
           f"{'' if args.n_steps else ' (model default)'} | "
           f"DiT {'residual' if model.dit_residual else 'full field'} | "
