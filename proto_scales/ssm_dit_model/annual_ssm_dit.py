@@ -437,6 +437,7 @@ class AnnualSSMOutpaintingDiT(nn.Module):
         learnable_timescales=True,
         field_memory_rank=32,
         stochastic_z=False,
+        dit_dropout=0.0,
         # auxiliary SSM objectives
         ssm_elbo_weight=1.0,
         ssm_kl_weight=5.0,
@@ -493,6 +494,7 @@ class AnnualSSMOutpaintingDiT(nn.Module):
             hidden=hidden,
             depth=depth,
             heads=heads,
+            dropout=dit_dropout,
         )
 
     # ------------------------------------------------------------------

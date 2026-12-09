@@ -245,6 +245,8 @@ def build_arg_parser():
                    help="Train the latent process alone (ELBO + rollout + pr head): no DiT pass, DiT frozen. Much cheaper per step; check it with eval_jepa_rollout / eval_elbo_dit_bias --ssm_only, then train the DiT with --ssm_weights <run>/model_out --freeze_ssm")
     p.add_argument("--ctx_offset_std", type=float, default=0.0,
                    help="DiT context-offset augmentation: each training window's context gets a constant offset per sample and channel, N(0, s^2) with s ~ U(0, this) in normalised units; targets untouched. Teaches the DiT not to carry the level of its context from block to block. 0 = off; try the size of the drift to suppress, e.g. 0.2-0.3")
+    p.add_argument("--dit_dropout", type=float, default=0.0,
+                   help="DiT dropout on the attention weights and the MLP hidden layer, training only (the ScalesMesh DiT used 0.1). Adds no parameters: checkpoints load either way. 0 = off")
     p.add_argument("--rollout_obs_var", action="store_true",
                    help="Rollout loss = 0.5 r^2 / learned per-region obs variance (gradient stopped) instead of plain MSE: same scale as the ELBO NLL, and low-noise regions get their weight")
     p.add_argument("--chunk_len", type=int, default=N,
@@ -353,7 +355,7 @@ if __name__ == "__main__":
             forced_readout_hidden=args.forced_readout_hidden,
             warming_taus=tuple(args.warming_taus),
             cond_baseline=args.cond_baseline, baseline_rank=args.baseline_rank,
-            cond_u=not args.cond_no_u,
+            cond_u=not args.cond_no_u, dit_dropout=args.dit_dropout,
             pr_emission_hidden=args.pr_emission_hidden,
             pr_weight=args.pr_weight, pr_detach_z=args.pr_detach_z,
             dit_residual=args.dit_residual,

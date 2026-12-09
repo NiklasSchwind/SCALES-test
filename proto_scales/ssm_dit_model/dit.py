@@ -60,8 +60,9 @@ class TimestepEmbedder(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(self, hidden, heads):
+    def __init__(self, hidden, heads, dropout=0.0):
         super().__init__()
+        self.dropout = float(dropout)
         if hidden % heads != 0:
             raise ValueError("hidden must be divisible by heads")
         self.heads = heads
@@ -76,16 +77,22 @@ class Attention(nn.Module):
         # Full (non-causal) attention: the denoiser sees the whole window at
         # once, including the observed context on both sides of any gap. That is
         # what makes this outpainting rather than autoregression.
-        out = F.scaled_dot_product_attention(q, k, v)
+        out = F.scaled_dot_product_attention(
+            q, k, v, dropout_p=self.dropout if self.training else 0.0)
         out = out.transpose(1, 2).reshape(B, T, C)
         return self.proj(out)
 
 
 class DiTBlock(nn.Module):
-    def __init__(self, hidden, heads, mlp_ratio=4.0):
+    """adaLN-Zero block. `dropout`: on the attention weights and on the MLP
+    hidden layer, training only (as in the ScalesMesh DiT). No parameters, so
+    state dicts do not depend on it."""
+
+    def __init__(self, hidden, heads, mlp_ratio=4.0, dropout=0.0):
         super().__init__()
+        self.dropout = float(dropout)
         self.norm1 = nn.LayerNorm(hidden, elementwise_affine=False, eps=1e-6)
-        self.attn = Attention(hidden, heads)
+        self.attn = Attention(hidden, heads, dropout)
         self.norm2 = nn.LayerNorm(hidden, elementwise_affine=False, eps=1e-6)
         mlp_hidden = int(hidden * mlp_ratio)
         self.mlp = nn.Sequential(
@@ -102,8 +109,17 @@ class DiTBlock(nn.Module):
     def forward(self, x, c):
         shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = self.adaLN(c).chunk(6, dim=-1)
         x = x + gate_a.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_a, scale_a))
-        x = x + gate_m.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_m, scale_m))
+        x = x + gate_m.unsqueeze(1) * self._mlp(modulate(self.norm2(x), shift_m, scale_m))
         return x
+
+    def _mlp(self, x):
+        # self.mlp's layout (Linear, GELU, Linear) is kept so that old state
+        # dicts load; the dropout goes between its layers here.
+        lin1, act, lin2 = self.mlp
+        h = act(lin1(x))
+        if self.dropout > 0:
+            h = F.dropout(h, self.dropout, self.training)
+        return lin2(h)
 
 
 class FinalLayer(nn.Module):
@@ -134,7 +150,7 @@ class DiT1D(nn.Module):
     """
 
     def __init__(self, in_channels, cond_dim, max_len, hidden=384, depth=8, heads=6,
-                 mlp_ratio=4.0):
+                 mlp_ratio=4.0, dropout=0.0):
         super().__init__()
         self.in_channels = in_channels
         self.max_len = max_len
@@ -144,7 +160,8 @@ class DiT1D(nn.Module):
         self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden))
         nn.init.normal_(self.pos_embed, std=0.02)
         self.t_embed = TimestepEmbedder(hidden)
-        self.blocks = nn.ModuleList([DiTBlock(hidden, heads, mlp_ratio) for _ in range(depth)])
+        self.blocks = nn.ModuleList([DiTBlock(hidden, heads, mlp_ratio, dropout)
+                                     for _ in range(depth)])
         self.final = FinalLayer(hidden, in_channels)
 
     def forward(self, x, t_diff, cond, mask):

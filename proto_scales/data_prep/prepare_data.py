@@ -343,13 +343,13 @@ def process_scenarios(experiment_scenario_path, simulation_name, baseline_scenar
     df_experiment = pd.read_csv(experiment_scenario_path, parse_dates=["time"])
     df_experiment = reorder_columns(df_experiment)
     df_experiment['time'] = df_experiment['time'].astype(str)
-    df_experiment['time'] = df_experiment['time'].apply(lambda x: datetime.strptime(x.split('.')[0], "%Y-%m-%d %H:%M:%S"))
+    df_experiment['time'] = df_experiment['time'].apply(lambda x: datetime.strptime(x.split('.')[0].zfill(19), "%Y-%m-%d %H:%M:%S"))
 
     #if 'historical' in baseline_scenario_path:
     df_baseline = pd.read_csv(baseline_scenario_path, parse_dates=["time"])
     df_baseline = reorder_columns(df_baseline)
     df_baseline['time'] = df_baseline['time'].astype(str)
-    df_baseline['time'] = df_baseline['time'].apply(lambda x: datetime.strptime(x.split('.')[0], "%Y-%m-%d %H:%M:%S"))
+    df_baseline['time'] = df_baseline['time'].apply(lambda x: datetime.strptime(x.split('.')[0].zfill(19), "%Y-%m-%d %H:%M:%S"))
   
 
     first_year_experiment = df_experiment['time'][0].year
@@ -362,8 +362,9 @@ def process_scenarios(experiment_scenario_path, simulation_name, baseline_scenar
 
     # cut the last years from the scenario simulation if the simulation is longer then 350 years
     if (df_experiment['time'].iloc[-1].year - df_experiment['time'][0].year) > 350: 
+        y0 = min(dt.year for dt in df_experiment['time'])
         df_experiment = df_experiment[
-            [dt.year <= min(dt.year for dt in df_experiment['time']) + 350 for dt in df_experiment['time']]
+            [dt.year <= y0 + 350 for dt in df_experiment['time']]
                 ].reset_index(drop=True)
 
     # shift years in baseline simulation so that last year is one year earlier then the first year of the scenario simulation
@@ -378,8 +379,9 @@ def process_scenarios(experiment_scenario_path, simulation_name, baseline_scenar
     # and set the first year of the concatenated simulation to 1700
     if (df_experiment['time'].iloc[-1].year - df_experiment['time'][0].year) > 500: 
         delete_additional_years = (df_experiment['time'].iloc[-1].year - df_experiment['time'][0].year) - 500
+        y0 = min(dt.year for dt in df_experiment['time'])
         df_experiment = df_experiment[
-            [dt.year >= min(dt.year for dt in df_experiment['time']) + delete_additional_years for dt in df_experiment['time']]
+            [dt.year >= y0 + delete_additional_years for dt in df_experiment['time']]
                 ].reset_index(drop=True)
 
         # Shift remaining years so first year becomes start_year
@@ -407,7 +409,7 @@ def process_scenarios(experiment_scenario_path, simulation_name, baseline_scenar
   
     df_baseline = copy.deepcopy(df_experiment)
     df_baseline['time'] = df_baseline['time'].astype(str)
-    df_baseline['time'] = df_baseline['time'].apply(lambda x: datetime.strptime(x.split('.')[0], "%Y-%m-%d %H:%M:%S"))
+    df_baseline['time'] = df_baseline['time'].apply(lambda x: datetime.strptime(x.split('.')[0].zfill(19), "%Y-%m-%d %H:%M:%S"))
 
     # calculate the mean of the first 50 years for every region 
     df_baseline = df_baseline[(df_baseline['time'].dt.year >= first_year) & (df_baseline['time'].dt.year <= first_year+50)]

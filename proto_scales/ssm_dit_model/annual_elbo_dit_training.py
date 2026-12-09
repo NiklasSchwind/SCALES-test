@@ -137,6 +137,7 @@ def run_train(
     cond_baseline=False,
     baseline_rank=32,
     cond_u=True,
+    dit_dropout=0.0,
     pr_weight=1.0,
     pr_detach_z=True,
     dit_residual=False,
@@ -343,6 +344,7 @@ def run_train(
         enc_context_len=enc_context_len, rollout_obs_var=rollout_obs_var,
         ssm_only=ssm_only, ctx_offset_std=ctx_offset_std,
         cond_baseline=cond_baseline, baseline_rank=baseline_rank, cond_u=cond_u,
+        dit_dropout=dit_dropout,
     ).to(device)
 
     n_blocks = raw_model.n_blocks(horizon)
@@ -352,6 +354,9 @@ def run_train(
               f"{' + pr head' if pr_emission else ''}); the DiT is frozen and never "
               "run. 'val' is the latent-process loss at full beta. Reuse with "
               "--ssm_weights <run>/model_out --freeze_ssm")
+    if is_main and dit_dropout > 0 and not ssm_only:
+        print(f"[model] DiT dropout {dit_dropout} (attention weights and MLP hidden, "
+              "training only)")
     if is_main and ctx_offset_std > 0 and not ssm_only:
         print(f"[model] context-offset augmentation: per-sample std ~ U(0, "
               f"{ctx_offset_std}) in normalised units, context only, training only")

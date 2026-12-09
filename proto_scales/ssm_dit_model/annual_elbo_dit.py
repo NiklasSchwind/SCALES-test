@@ -1238,6 +1238,7 @@ _CFG_MAP = {
     "enc_context_len": "enc_context_len", "rollout_obs_var": "rollout_obs_var",
     "reservoir_tau": "reservoir_tau_range", "baseline_rank": "baseline_rank",
     "forced_readout_hidden": "forced_readout_hidden", "warming_taus": "warming_taus",
+    "dit_dropout": "dit_dropout",
 }
 
 
