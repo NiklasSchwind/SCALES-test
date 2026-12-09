@@ -1,0 +1,209 @@
+"""
+Configuration of a scales_dit run: dataclasses with the defaults, a YAML file
+that overrides them, and `--set key=value` overrides on the command line.
+
+    python -m proto_scales.scales_dit.train --config my_run.yaml \
+        --set dit.dropout=0.2 --set data.rm_scenarios=[ssp460]
+
+Defaults
+--------
+encoder  the causal GSAT Transformer of the comparative study
+         (ssm_dit_model/prefilter_mlp, `transformer`): summary features of the
+         annual GSAT path, hidden 64, 2 layers, 4 heads, feed-forward 2 x hidden,
+         no positional encoding, AdamW lr 3e-3 / weight decay 1e-4, cosine
+         decay over 1500 steps, batch 32, 3 seeds, early stopping on one
+         held-out member per scenario, scenarios weighted equally.
+dit      the DiT settings of the current SSM+DiT runs (2026-12-09): residual
+         around the baseline, no GSAT in the DiT conditioning, hidden 192,
+         depth 4, heads 6, cond_dim 256, dropout 0.1, context and block 120
+         months, 2 blocks per step over a 1200-month horizon,
+         ctx_offset_std 0.2, field memory rank 32, baseline rank 32.
+train    400 epochs, batch 8, lr 1e-4, weight decay 1e-4, 500 warm-up steps,
+         EMA 0.999, stride 7.
+"""
+
+import ast
+import dataclasses
+import os
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+import yaml
+
+TRAIN_SCENARIOS = ['ssp585', 'esm-1pct-brch-1000pgc-from-025', 'esm-1pct-brch-750pgc-from-025',
+                   'esm-1pct-brch-2000pgc-from-025', 'ssp460', 'ssp245', 'ssp534-over',
+                   'abrupt-4xco2', 'flat10-cdr-from-025', 'flat10-zec-from-025',
+                   'flat10-from-025', 'ssp370']
+
+DATA_PATHS = {
+    "IIASA": "/projects/icigroup/CMIP6/cmip6-ng-inc-oceans/{model}",
+    "ASC": "/gpfs/data/fs73093/kain/CMIP6/cmip6-ng-inc-oceans/{model}",
+    "LOCAL": "/Users/vkain/data_models/data/scales_cmip6/{model}",
+}
+
+
+@dataclass
+class DataConfig:
+    esm: str = "ACCESS-ESM1-5"
+    cluster: str = "IIASA"                    # key of DATA_PATHS
+    path: Optional[str] = None                # overrides cluster; may contain {model}
+    scenarios: List[str] = field(default_factory=lambda: list(TRAIN_SCENARIOS))
+    add_scenarios: List[str] = field(default_factory=list)
+    rm_scenarios: List[str] = field(default_factory=list)
+    max_members: Optional[int] = None         # per scenario; None = all
+    cache: Optional[str] = None               # pickle of the loaded trajectories
+
+    def data_path(self):
+        p = self.path or DATA_PATHS[self.cluster]
+        return p.format(model=self.esm)
+
+    def train_scenarios(self):
+        out = list(dict.fromkeys(self.scenarios + self.add_scenarios))
+        return [s for s in out if s not in self.rm_scenarios]
+
+
+@dataclass
+class EncoderConfig:
+    """Causal GSAT Transformer -> annual forced response (the baseline)."""
+    hidden: int = 64
+    layers: int = 2
+    heads: int = 4
+    ff_mult: int = 2                          # feed-forward width = ff_mult * hidden
+    dropout: float = 0.0
+    clock: List[str] = field(default_factory=list)   # subset of ["t", "cum", "mean"]
+    seeds: int = 3                            # ensemble; the baseline is the mean
+    # stage 1 (pre-training on annual ensemble means, as in the study)
+    steps: int = 1500
+    lr: float = 3e-3
+    weight_decay: float = 1e-4
+    batch: int = 32
+    val_every: int = 50
+    log_every: int = 100
+    grad_clip: float = 1.0
+    # stage 2
+    freeze: bool = True                       # keep the encoder fixed while the DiT trains
+    finetune_weight: float = 1.0              # weight of its annual MSE if not frozen
+    weights: Optional[str] = None             # reuse a pre-trained encoder.pt
+
+
+@dataclass
+class DiTConfig:
+    residual: bool = True                     # generate field - baseline
+    cond: List[str] = field(default_factory=lambda: ["baseline"])  # + "hidden"
+    baseline_rank: int = 32
+    hidden_rank: int = 32                     # projection of the encoder state ("hidden")
+    field_memory_rank: int = 32
+    timescales_years: Tuple[float, ...] = (1.0, 5.0, 20.0)
+    learnable_timescales: bool = True
+    month_embed_dim: int = 32
+    cond_dim: int = 256
+    hidden: int = 192
+    depth: int = 4
+    heads: int = 6
+    mlp_ratio: float = 4.0
+    dropout: float = 0.1
+    context_len: int = 120                    # months
+    block_len: int = 120                      # months
+    n_flow_steps: int = 50
+    ctx_offset_std: float = 0.2               # normalised units, context only
+
+
+@dataclass
+class TrainConfig:
+    horizon: int = 1200                       # months of future per training window
+    blocks_per_step: int = 2
+    stride: int = 7                           # months between windows; coprime with 12
+    batch_size: int = 8
+    epochs: int = 400
+    lr: float = 1e-4
+    weight_decay: float = 1e-4
+    warmup_steps: int = 500
+    grad_clip: float = 1.0
+    ema_decay: float = 0.999
+    scenario_balance: bool = True             # every scenario the same weight per epoch
+    ckpt_every: int = 10
+    log_every: int = 100
+    seed: int = 0
+    out_root: str = "outputs_scales_dit"
+    tag: str = ""
+    weights: Optional[str] = None             # warm start of the whole model
+
+
+@dataclass
+class Config:
+    data: DataConfig = field(default_factory=DataConfig)
+    encoder: EncoderConfig = field(default_factory=EncoderConfig)
+    dit: DiTConfig = field(default_factory=DiTConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+
+    def to_dict(self):
+        return dataclasses.asdict(self)
+
+    def save(self, path):
+        with open(path, "w") as f:
+            yaml.safe_dump(_plain(self.to_dict()), f, sort_keys=False)
+
+
+def _plain(x):
+    if isinstance(x, dict):
+        return {k: _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    return x
+
+
+def _coerce(value, current, name):
+    """Cast a YAML/CLI value to the type of the default."""
+    if isinstance(current, tuple):
+        return tuple(value)
+    if isinstance(current, bool) and not isinstance(value, bool):
+        raise TypeError(f"{name}: expected a bool, got {value!r}")
+    if isinstance(current, float) and isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
+    return value
+
+
+def _update(obj, d, prefix=""):
+    names = {f.name for f in dataclasses.fields(obj)}
+    for k, v in d.items():
+        if k not in names:
+            raise KeyError(f"unknown config key {prefix}{k}; known: {sorted(names)}")
+        cur = getattr(obj, k)
+        if dataclasses.is_dataclass(cur):
+            if not isinstance(v, dict):
+                raise TypeError(f"{prefix}{k} is a section, got {v!r}")
+            _update(cur, v, f"{prefix}{k}.")
+        else:
+            setattr(obj, k, _coerce(v, cur, prefix + k))
+
+
+def parse_value(s):
+    """CLI value: YAML syntax (numbers, true/false, null, [a, b])."""
+    try:
+        return yaml.safe_load(s)
+    except yaml.YAMLError:
+        return ast.literal_eval(s)
+
+
+def load_config(path=None, overrides=()):
+    """Defaults, then the YAML file, then `key.sub=value` overrides."""
+    cfg = Config()
+    if path:
+        with open(path) as f:
+            _update(cfg, yaml.safe_load(f) or {})
+    for ov in overrides:
+        if "=" not in ov:
+            raise ValueError(f"override {ov!r} is not key=value")
+        key, val = ov.split("=", 1)
+        d = cur = {}
+        parts = key.strip().split(".")
+        for p_ in parts[:-1]:
+            cur[p_] = {}
+            cur = cur[p_]
+        cur[parts[-1]] = parse_value(val)
+        _update(cfg, d)
+    return cfg
+
+
+def load_run_config(run_dir):
+    return load_config(os.path.join(run_dir, "config.yaml"))
