@@ -224,5 +224,30 @@ def load_config(path=None, overrides=()):
     return cfg
 
 
-def load_run_config(run_dir):
-    return load_config(os.path.join(run_dir, "config.yaml"))
+# Options added after the first scales_dit runs. A run whose config.yaml lacks
+# one was trained without it, i.e. with the value here, not today's default.
+LEGACY_VALUES = {
+    ("encoder", "monthly"): False,            # annual baseline
+    ("dit", "residual_norm"): False,          # residual not rescaled
+    ("dit", "p_no_context"): 0.0,             # always the full context in training
+}
+
+
+def load_run_config(run_dir, verbose=True):
+    """The config a run was trained with: its config.yaml, with options it
+    predates set to their legacy values (LEGACY_VALUES)."""
+    path = os.path.join(run_dir, "config.yaml")
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    cfg = load_config(path)
+    legacy = []
+    for (sec, key), val in LEGACY_VALUES.items():
+        if key not in (raw.get(sec) or {}):
+            setattr(getattr(cfg, sec), key, val)
+            legacy.append(f"{sec}.{key}={val}")
+    if "context_lengths" not in (raw.get("dit") or {}):
+        cfg.dit.context_lengths = [cfg.dit.context_len]
+    if legacy and verbose:
+        print(f"[config] {run_dir} predates some options; using the values it was "
+              f"trained with: {', '.join(legacy)}")
+    return cfg

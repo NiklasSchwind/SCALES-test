@@ -324,3 +324,22 @@ def test_teacher_forcing_uses_true_context():
     assert not torch.allclose(free[:, nb:], tf[:, nb:])      # later blocks: true vs generated
     assert not torch.allclose(tf[:, nb:], tf2[:, nb:])       # and they read the true future
     assert torch.allclose(tf[:, :nb], tf2[:, :nb])
+
+
+def test_legacy_run_config(tmp_path):
+    """A config.yaml from before encoder.monthly / dit.residual_norm / random
+    context is rebuilt the way that run was trained."""
+    import yaml
+    from proto_scales.scales_dit.config import load_run_config
+    d = Config().to_dict()
+    for sec, key in (("encoder", "monthly"), ("dit", "residual_norm"), ("dit", "p_no_context"),
+                     ("dit", "context_lengths")):
+        del d[sec][key]
+    d["dit"]["timescales_years"] = list(d["dit"]["timescales_years"])
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(d))
+    cfg = load_run_config(tmp_path, verbose=False)
+    assert not cfg.encoder.monthly and not cfg.dit.residual_norm and cfg.dit.p_no_context == 0
+    assert cfg.dit.context_lengths == [cfg.dit.context_len]
+    Config().save(tmp_path / "config.yaml")                   # a current run: today's values
+    cfg = load_run_config(tmp_path, verbose=False)
+    assert cfg.encoder.monthly and cfg.dit.residual_norm and cfg.dit.p_no_context == 0.2

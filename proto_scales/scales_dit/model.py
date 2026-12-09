@@ -476,14 +476,16 @@ def build_model(cfg, y_dim, encoder=None):
 
 
 def load_scales_dit_annual(run_dir, y_dim=None, u_dim=1, device="gpu", ema=True,
-                          checkpoint=None, **_):
+                          checkpoint=None, u_scaler=None, **_):
     """
     Same signature, checkpoint selection and return as
     `annual_elbo_dit.load_elbo_dit_annual`: checkpoint None/"latest" -> the
     highest epoch in run_dir/checkpoints, else model_out; "model_out" or an
     epoch number explicitly; `ema` picks the weights of an epoch checkpoint.
-    y_dim and u_dim are checked against the run. Returns (model, tas_scaler,
-    pr_scaler, u_scaler), model in eval mode.
+    y_dim and u_dim are checked against the run. `u_scaler` (a path or a
+    StandardScaler) overrides run_dir/u_scaler.out; runs that predate it get
+    it refitted from their data (see `refit_u_scaler`). Returns (model,
+    tas_scaler, pr_scaler, u_scaler), model in eval mode.
     """
     import glob
     import re
@@ -503,11 +505,39 @@ def load_scales_dit_annual(run_dir, y_dim=None, u_dim=1, device="gpu", ema=True,
     if int(u_dim) != 1:
         raise ValueError("scales_dit reads one forcing (GSAT): u_dim must be 1")
     u_path = os.path.join(run_dir, "u_scaler.out")
-    if not os.path.exists(u_path):
-        raise FileNotFoundError(f"{u_path} missing: run trained before the u scaler was saved")
-    u_sc = StandardScaler.from_file(u_path)
+    if u_scaler is not None:
+        u_sc = StandardScaler.from_file(u_scaler) if isinstance(u_scaler, str) else u_scaler
+    elif os.path.exists(u_path):
+        u_sc = StandardScaler.from_file(u_path)
+    else:
+        u_sc = refit_u_scaler(run_dir, tas_sc)
     model.set_u_scaler(u_sc)
     return model, tas_sc, pr_sc, u_sc
+
+
+def refit_u_scaler(run_dir, tas_sc=None, save=True):
+    """
+    The GSAT scaler of a run that predates u_scaler.out: refit exactly as
+    training does (same scenarios, members and split from its config.yaml, so
+    the same scaler), checked against the run's saved tas scaler, and written
+    to run_dir/u_scaler.out for the next load. Reads the run's data (its
+    data.cluster / data.path / data.cache).
+    """
+    from proto_scales.scales_dit.config import load_run_config
+    from proto_scales.scales_dit.data import fit_scalers, load_members, split_members
+
+    cfg = load_run_config(run_dir, verbose=False)
+    print(f"[load] {run_dir} has no u_scaler.out: refitting it from {cfg.data.data_path()}")
+    train, _ = split_members(load_members(cfg.data)[0])
+    tas_fit, _, u_sc = fit_scalers(train)
+    if tas_sc is not None and not (np.allclose(tas_fit.mean_, tas_sc.mean_)
+                                   and np.allclose(tas_fit.std_, tas_sc.std_)):
+        raise RuntimeError("the refitted tas scaler differs from the run's y_scaler.out: the "
+                           "data differ from training; pass u_scaler= explicitly")
+    if save:
+        u_sc.save(os.path.join(run_dir, "u_scaler.out"))
+        print(f"[load] wrote {os.path.join(run_dir, 'u_scaler.out')} (checked against y_scaler.out)")
+    return u_sc
 
 
 def load_scales_dit(run_dir, device="cpu", checkpoint=None, ema=True):
@@ -526,7 +556,13 @@ def load_scales_dit(run_dir, device="cpu", checkpoint=None, ema=True):
         ck = torch.load(os.path.join(run_dir, "checkpoints", f"scales_dit_epoch{int(checkpoint):04d}.pt"),
                         map_location="cpu")
         sd = ck["ema" if ema else "model"]
-    model.load_state_dict(sd)
+    # buffers added after the first runs; their defaults are what those runs
+    # used (no residual scaling; the u scaler is set by load_scales_dit_annual)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    bad = [k for k in missing if k not in ("res_sd", "u_mean", "u_std")]
+    if bad or unexpected:
+        raise RuntimeError(f"state dict of {run_dir} does not match its config: missing "
+                           f"{bad}, unexpected {unexpected}")
     model.to(device).eval()
     tas_sc = StandardScaler.from_file(os.path.join(run_dir, "y_scaler.out"))
     pr_sc = StandardScaler.from_file(os.path.join(run_dir, "pr_scaler.out"))
