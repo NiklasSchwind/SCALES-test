@@ -56,6 +56,11 @@ which should stay near 0 at every lead.
 Printed and saved to summary.csv: mean bias over the first block, years 1-50,
 51-100, 101-200, 201+ for every curve, plus per-block bias. Arrays (incl.
 every sample's regional field) go to `bias.npz`.
+
+With --max_trajs > 1 (several members), the ensemble mean over the members of
+each scenario and start year is scored at the end (ens_mean_bias): sustained
+bias per region with a split-half noise floor, in ensmean_summary.txt and
+ensmean_*.csv/png.
 """
 
 import argparse
@@ -70,6 +75,7 @@ import torch
 
 from proto_scales.ssm_dit_model.annual_elbo_dit import load_elbo_dit_annual
 from proto_scales.ssm_dit_model.annual_ssm import to_annual
+from proto_scales.ssm_dit_model.ens_mean_bias import ensemble_mean_bias
 from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
 
 MONTHS = 12
@@ -334,8 +340,10 @@ def main():
             print("\nmean bias (model - ESM), by lead years")
             print(df.to_string(index=False))
         df.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
-    np.savez_compressed(os.path.join(out_dir, "bias.npz"), **saved)
+    np.savez_compressed(os.path.join(out_dir, "bias.npz"), regions=np.array(regions), **saved)
     print(f"\nwrote plots + summary.csv + region_bias_*.csv + bias.npz to {out_dir}")
+    # ensemble mean over the members of each scenario/start (ens_mean_bias)
+    ensemble_mean_bias(saved, regions, out_dir, plot_regions=args.regions)
 
 
 if __name__ == "__main__":
