@@ -343,3 +343,146 @@ def test_legacy_run_config(tmp_path):
     Config().save(tmp_path / "config.yaml")                   # a current run: today's values
     cfg = load_run_config(tmp_path, verbose=False)
     assert cfg.encoder.monthly and cfg.dit.residual_norm and cfg.dit.p_no_context == 0.2
+
+
+# ─────────────────────────────── multi-ESM ───────────────────────────────────
+def esm_items(n_per=6, Y=30, slopes=(1.0, -1.0)):
+    """Two synthetic ESMs that differ only in the pattern per degree (slope),
+    with the SAME GSAT paths: only z_cnp can tell them apart (with ESM-specific
+    paths the Transformer recognises the ESM from the path and ignores z)."""
+    rng = np.random.default_rng(1)
+    out = []
+    for e, a in enumerate(slopes):
+        for i in range(n_per):
+            g = gsat(Y, i)
+            f = (a * np.repeat(g, 12)[:, None] * np.ones(2 * R)
+                 + 0.1 * rng.standard_normal((12 * Y, 2 * R))).astype(np.float32)
+            out.append(dict(scenario=f"E{e}/s{i % 2}", esm=f"E{e}", name=f"E{e}/s{i % 2}:{i}",
+                            field=f, g=g))
+    return out
+
+
+def multi_cfg(**dit):
+    cfg = small_cfg(**dit)
+    cfg.cnp.z_dim, cfg.cnp.context_len, cfg.cnp.r_dim, cfg.cnp.hidden = 2, 60, 16, 32
+    cfg.encoder.hidden, cfg.encoder.heads, cfg.encoder.steps = 16, 4, 300
+    cfg.encoder.lr = 3e-3
+    return cfg
+
+
+def test_group_weights_balance_esms():
+    from proto_scales.scales_dit.data import group_weights
+    esm = ["A"] * 6 + ["B"] * 2
+    scen = ["a1"] * 4 + ["a2"] * 2 + ["b1"] * 2
+    w = group_weights(esm, scen)
+    assert np.isclose(w.sum(), 1.0)
+    assert np.isclose(w[:6].sum(), 0.5) and np.isclose(w[6:].sum(), 0.5)
+    assert np.isclose(w[:4].sum(), 0.25) and np.isclose(w[4:6].sum(), 0.25)
+    # one ESM: the old per-scenario weights
+    w1 = group_weights([""] * 6, scen[:6])
+    assert np.isclose(w1[:4].sum(), 0.5)
+
+
+def test_cnp_sampler_other_trajectory_same_esm():
+    from proto_scales.scales_dit.data import CNPContextSampler
+    it = esm_items()
+    smp = CNPContextSampler(it, 60, seed=0)
+    for t in it:
+        for _ in range(5):
+            f, g, st = smp.draw(t["esm"], t["name"])
+            src = [s for s in it if np.array_equal(s["g"], g)
+                   and np.array_equal(s["field"][st:st + 60], f)]
+            assert len(src) == 1 and src[0]["esm"] == t["esm"] and src[0]["name"] != t["name"]
+            assert f.shape == (60, 2 * R) and np.array_equal(f, src[0]["field"][st:st + 60])
+
+
+def test_multi_pretrain_separates_esms():
+    from proto_scales.scales_dit.data import CNPContextSampler
+    from proto_scales.scales_dit.gsat_encoder import z_separation
+    cfg = multi_cfg()
+    it = esm_items()
+    smp = CNPContextSampler(it, cfg.cnp.context_len, seed=0)
+    torch.manual_seed(0)
+    enc = pretrain(cfg.encoder, it, [], 2 * R, verbose=False, cc=cfg.cnp, sampler=smp)
+    sep, _ = z_separation(enc, it, smp)
+    assert min(sep.values()) > 1.5, sep
+    # the same GSAT path, conditioned on each ESM: the baseline follows its slope
+    g = torch.tensor(gsat(30, 2), dtype=torch.float32)[None]          # a path of both ESMs
+    with torch.no_grad():
+        outs = []
+        for e in ("E0", "E1"):
+            ctx = smp.batch([t for t in it if t["esm"] == e][:1], fixed_seed=3)
+            outs.append(enc(g, enc.posterior(*ctx)[0])[0].mean((2, 3))[0, -10:].mean())
+    late = float(g[0, -10:].mean())
+    # opposite signs, each a sizeable part of +-late (short training)
+    assert outs[0] > 0.3 * late and outs[1] < -0.3 * late, (outs, late)
+
+
+def _multi_model():
+    from proto_scales.scales_dit.data import CNPContextSampler
+    cfg = multi_cfg()
+    cfg.encoder.steps = 20
+    it = esm_items()
+    smp = CNPContextSampler(it, cfg.cnp.context_len, seed=0)
+    enc = pretrain(cfg.encoder, it, [], 2 * R, verbose=False, cc=cfg.cnp, sampler=smp)
+    model = build_model(cfg, R, enc)
+    model.set_residual_scale(it, sampler=smp)
+    return model, it, smp
+
+
+def test_multi_loss_and_window_items():
+    model, it, smp = _multi_model()
+    ds = WindowDataset(it, 24, 48, stride=7, cnp_sampler=smp)
+    from torch.utils.data import DataLoader
+    batch = next(iter(DataLoader(ds, batch_size=4)))
+    assert len(batch) == 6 and batch[3].shape == (4, 60, 2 * R)
+    from proto_scales.scales_dit.train import unpack
+    field, g, st, ckw = unpack(batch, "cpu")
+    model.train()
+    for prm in list(model.dit.final.parameters()) + [p for b in model.dit.blocks
+                                                     for p in b.adaLN.parameters()]:
+        torch.nn.init.normal_(prm, std=0.05)          # adaLN-Zero: no gradient to c at init
+    for prm in model.dit.esm_embed[-1].parameters():
+        torch.nn.init.normal_(prm, std=0.05)
+    model.zero_grad(set_to_none=True)                 # stage-1 gradients left on the encoder
+    loss = model(field, g, st, block_idx=[0, 1], **ckw)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert model.dit.esm_embed[0].weight.grad.abs().sum() > 0         # z_cnp reaches the DiT
+    assert all(p.grad is None for p in model.encoder.parameters())   # frozen
+    with pytest.raises(ValueError):
+        model(field, g, st, block_idx=[0])                           # no context set
+
+
+def test_multi_sample_blocks_reads_the_history():
+    """The same GSAT path with an E0 or an E1 history: the baseline (and so
+    the sample) follows the ESM of the history."""
+    model, it, _ = _multi_model()
+    model.eval()
+    T = 12 * 30
+    u = torch.tensor(np.repeat(gsat(30, 99), 12)[:T], dtype=torch.float32).view(1, T, 1)
+    m0, m1 = 72, 72 + 60                                        # 60-month history
+    out = {}
+    for e in ("E0", "E1"):
+        f = torch.from_numpy([t for t in it if t["esm"] == e][0]["field"][:T])[None]
+        out[e] = model.sample_blocks(f[:, m0:m1, :R], f[:, m0:m1, R:], u[:, m0:m1], u[:, m1:],
+                                     u_pre=u[:, :m0], generator=torch.Generator().manual_seed(0),
+                                     return_baseline=True)
+        assert out[e][0].shape == (1, T - m1, R)
+    assert not torch.allclose(out["E0"][2], out["E1"][2])
+    assert model.history_len == 60
+    with pytest.raises(ValueError):
+        model.sample(None, torch.zeros(1, 30), 0, 24)          # no history, no z
+
+
+def test_esm_batches_never_mix_esms():
+    it = esm_items()
+    ds = WindowDataset(it, 24, 48, stride=7)
+    batches = ds.esm_batches(5)
+    assert sorted(i for _, b in batches for i in b) == list(range(len(ds)))
+    for e, b in batches:
+        assert 0 < len(b) <= 5 and {it[ds.index[i][0]]["esm"] for i in b} == {e}
+    # one ESM: the batches of a sequential loader
+    one = WindowDataset(items(), 24, 48, stride=7)
+    assert [b for _, b in one.esm_batches(4)] == [list(range(i, min(i + 4, len(one))))
+                                                   for i in range(0, len(one), 4)]

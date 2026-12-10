@@ -15,6 +15,16 @@ layer, a pre-norm Transformer encoder with a causal mask and NO positional
 encoding, and a linear head on [state, features]. Several seeds form an
 ensemble; the baseline is their mean.
 
+Several ESMs (`cnp.z_dim` > 0): every seed has its own CNP encoder
+q(z_cnp | context set) = N(mu, sigma^2) (`CNPContextEncoder`, as in
+multi_esm_model) and reads z_cnp twice: added to every year's input
+embedding (the response dynamics may differ), and as FiLM on the Transformer
+state before the head, h -> h (1 + gamma(z)) + beta(z) (the forced pattern
+per degree, where ESMs differ most; the product with the GSAT features is
+what a per-ESM pattern scaling needs). A context point is one month: the
+normalised tas and pr of all regions, the GSAT of its year (standardised with
+the g feature's statistics) and sin/cos of the calendar month.
+
 Pre-training (`pretrain`) follows `NNResponse.fit`: MSE over all outputs,
 members drawn with equal total weight per scenario, AdamW, cosine decay,
 gradient clipping 1, early stopping on the held-out members. Differences from
@@ -23,11 +33,13 @@ values of each year (the forced change of the seasonal cycle), not annual
 means.
 """
 
+import math
 import time
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 CLOCK_FEATS = ("t", "cum", "mean")
 N_BASE_FEATS = 6
@@ -56,21 +68,62 @@ def summary_features(g, clock=()):
     return torch.stack(cols, dim=-1)
 
 
-class GSATTransformer(nn.Module):
-    """One seed: `SeqNet(kind="transformer")` returning (output, state)."""
+def cnp_kl(mu, sigma):
+    """KL(N(mu, sigma^2) || N(0, I)) summed over the last dim."""
+    return (0.5 * (mu ** 2 + sigma ** 2 - 1.0) - torch.log(sigma)).sum(-1)
 
-    def __init__(self, n_feat, n_out, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0):
+
+class CNPContextEncoder(nn.Module):
+    """Context set [B, L, point_dim] -> (mu, sigma) [B, z_dim]: a shared MLP
+    per point, mean over points, a head; sigma >= sigma_min
+    (`multi_esm_model.multi_esm_elbo_dit.CNPContextEncoder`)."""
+
+    def __init__(self, point_dim, z_dim=4, r_dim=128, hidden=256, sigma_min=0.1):
+        super().__init__()
+        self.sigma_min = float(sigma_min)
+        self.point_mlp = nn.Sequential(
+            nn.Linear(point_dim, hidden), nn.SiLU(),
+            nn.Linear(hidden, hidden), nn.SiLU(),
+            nn.Linear(hidden, r_dim))
+        self.head = nn.Sequential(nn.Linear(r_dim, hidden), nn.SiLU(),
+                                  nn.Linear(hidden, 2 * z_dim))
+
+    def forward(self, points):
+        r = self.point_mlp(points).mean(dim=1)
+        mu, s = self.head(r).chunk(2, dim=-1)
+        return mu, self.sigma_min + (1.0 - self.sigma_min) * F.softplus(s)
+
+
+class GSATTransformer(nn.Module):
+    """One seed: `SeqNet(kind="transformer")` returning (output, state);
+    with `z_dim` > 0 also its CNP encoder and the z_cnp input / FiLM layers."""
+
+    def __init__(self, n_feat, n_out, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0,
+                 z_dim=0, point_dim=0, cnp_r_dim=128, cnp_hidden=256, sigma_min=0.1):
         super().__init__()
         self.inp = nn.Linear(n_feat, hidden)
         layer = nn.TransformerEncoderLayer(hidden, heads, ff_mult * hidden, dropout=dropout,
                                            batch_first=True, norm_first=True)
         self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.head = nn.Linear(hidden + n_feat, n_out)
+        self.z_dim = int(z_dim)
+        if self.z_dim:
+            self.cnp = CNPContextEncoder(point_dim, z_dim, cnp_r_dim, cnp_hidden, sigma_min)
+            self.z_in = nn.Linear(z_dim, hidden)
+            self.z_film = nn.Linear(z_dim, 2 * hidden)
 
-    def forward(self, x):
+    def forward(self, x, z=None):
         Y = x.shape[1]
         mask = torch.triu(torch.full((Y, Y), float("-inf"), device=x.device), 1)
-        h = self.enc(self.inp(x), mask=mask)
+        e = self.inp(x)
+        if self.z_dim:
+            if z is None:
+                raise ValueError("this encoder needs z_cnp (a multi-ESM run)")
+            e = e + self.z_in(z)[:, None]
+        h = self.enc(e, mask=mask)
+        if self.z_dim:
+            gamma, beta = self.z_film(z)[:, None].chunk(2, dim=-1)
+            h = h * (1.0 + gamma) + beta
         return self.head(torch.cat([h, x], dim=-1)), h
 
 
@@ -79,7 +132,8 @@ class GSATEncoder(nn.Module):
     `n_channels` outputs per year, or per calendar month with `monthly`."""
 
     def __init__(self, n_channels, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0,
-                 clock=(), seeds=3, monthly=False):
+                 clock=(), seeds=3, monthly=False, z_dim=0, cnp_r_dim=128, cnp_hidden=256,
+                 sigma_min=0.1):
         super().__init__()
         bad = set(clock) - set(CLOCK_FEATS)
         if bad:
@@ -90,16 +144,26 @@ class GSATEncoder(nn.Module):
         self.periods = 12 if monthly else 1
         n_out = self.n_out = n_channels * self.periods
         self.h_dim = hidden * seeds
-        self.nets = nn.ModuleList([
-            GSATTransformer(self.n_feat, n_out, hidden, layers, heads, ff_mult, dropout)
-            for _ in range(seeds)])
+        self.z_dim = int(z_dim)
+        self.point_dim = n_channels + 3 if self.z_dim else 0     # field, g, sin/cos month
+        self.esm_dim = self.z_dim * seeds                        # all seeds' mu (DiT adaLN)
+        self.net_kw = dict(hidden=hidden, layers=layers, heads=heads, ff_mult=ff_mult,
+                           dropout=dropout, z_dim=self.z_dim, point_dim=self.point_dim,
+                           cnp_r_dim=cnp_r_dim, cnp_hidden=cnp_hidden, sigma_min=sigma_min)
+        self.nets = nn.ModuleList([self.new_net() for _ in range(seeds)])
         self.register_buffer("feat_mu", torch.zeros(self.n_feat))
         self.register_buffer("feat_sd", torch.ones(self.n_feat))
 
+    def new_net(self):
+        return GSATTransformer(self.n_feat, self.n_out, **self.net_kw)
+
     @classmethod
-    def from_config(cls, ec, n_channels):
+    def from_config(cls, ec, n_channels, cc=None):
+        """cc: the CNPConfig (None or z_dim 0: a single-ESM encoder)."""
+        kw = {} if cc is None else dict(z_dim=cc.z_dim, cnp_r_dim=cc.r_dim,
+                                        cnp_hidden=cc.hidden, sigma_min=cc.sigma_min)
         return cls(n_channels, ec.hidden, ec.layers, ec.heads, ec.ff_mult, ec.dropout,
-                   tuple(ec.clock), ec.seeds, ec.monthly)
+                   tuple(ec.clock), ec.seeds, ec.monthly, **kw)
 
     def features(self, g):
         x = summary_features(g.to(self.feat_mu.dtype), self.clock)
@@ -113,12 +177,33 @@ class GSATEncoder(nn.Module):
             self.feat_mu.copy_(x.mean(0))
             self.feat_sd.copy_(x.std(0) + 1e-6)
 
-    def forward(self, g):
-        """g [B, Y] annual GSAT in K from the trajectory start -> (base
-        [B, Y, periods, n_channels] mean over seeds, h [B, Y, h_dim] states of
-        all seeds)."""
+    def context_points(self, field, g, st):
+        """Context set -> CNP points [B, L, n_channels + 3]: field [B, L, C]
+        (normalised), g [B, Y] annual GSAT (K) of its trajectory from the
+        start, st [B] its first month since the trajectory start."""
+        B, L, _ = field.shape
+        m = st.view(-1, 1).to(field.device) + torch.arange(L, device=field.device)
+        yi = (m // 12).clamp(max=g.shape[1] - 1)
+        gm = torch.gather(g.to(field.dtype), 1, yi)
+        gm = (gm - self.feat_mu[0]) / self.feat_sd[0]
+        ang = (2.0 * math.pi / 12.0) * (m % 12).to(field.dtype)
+        return torch.cat([field, gm[..., None], torch.sin(ang)[..., None],
+                          torch.cos(ang)[..., None]], dim=-1)
+
+    def posterior(self, field, g, st):
+        """q(z_cnp) of every seed from one context set: (mu, sigma)
+        [B, seeds, z_dim]."""
+        pts = self.context_points(field, g, st)
+        mus, sds = zip(*(net.cnp(pts) for net in self.nets))
+        return torch.stack(mus, 1), torch.stack(sds, 1)
+
+    def forward(self, g, z=None):
+        """g [B, Y] annual GSAT in K from the trajectory start, z [B, seeds,
+        z_dim] (multi-ESM only) -> (base [B, Y, periods, n_channels] mean over
+        seeds, h [B, Y, h_dim] states of all seeds)."""
         x = self.features(g)
-        outs, hs = zip(*(net(x) for net in self.nets))
+        outs, hs = zip(*(net(x, None if z is None else z[:, i])
+                         for i, net in enumerate(self.nets)))
         base = torch.stack(outs).mean(0)
         return base.view(*base.shape[:2], self.periods, self.n_channels), torch.cat(hs, dim=-1)
 
@@ -131,16 +216,23 @@ def _pad(arrs, fill=0.0):
     return torch.from_numpy(out)
 
 
-def pretrain(ec, train, val, n_channels, device="cpu", verbose=True):
+def pretrain(ec, train, val, n_channels, device="cpu", verbose=True, cc=None, sampler=None):
     """
     Stage 1. `train`, `val`: lists of dicts with g [Y] (K), field [12 Y,
-    n_channels] (normalised), scenario. Fits each seed on the annual means of
-    the field, or with `ec.monthly` on its 12 monthly values per year; early
-    stopping on `val`. Returns a GSATEncoder in eval mode.
+    n_channels] (normalised), scenario (and esm). Fits each seed on the
+    annual means of the field, or with `ec.monthly` on its 12 monthly values
+    per year; early stopping on `val`. Multi-ESM (`cc.z_dim` > 0, with a
+    `CNPContextSampler` over the training items): each step draws a context
+    set per member from another trajectory of its ESM, z_cnp ~ q(z | context)
+    (reparameterised), loss MSE + cc.kl_weight * KL; validation with fixed
+    contexts and z = mu. Returns a GSATEncoder in eval mode.
     """
     from proto_scales.scales_dit.data import annual, scenario_weights
 
-    enc = GSATEncoder.from_config(ec, n_channels)
+    enc = GSATEncoder.from_config(ec, n_channels, cc)
+    use_z = enc.z_dim > 0
+    if use_z and sampler is None:
+        raise ValueError("a multi-ESM encoder needs a CNPContextSampler")
     n_out = enc.n_out
 
     def target(f):
@@ -159,6 +251,8 @@ def pretrain(ec, train, val, n_channels, device="cpu", verbose=True):
 
     Gt, Tt, Mt = tensors(train)
     Gv, Tv, Mv = tensors(val) if val else (None, None, None)
+    # validation contexts: drawn once (fixed), from the training pool
+    Cv = tuple(x.to(device) for x in sampler.batch(val, fixed_seed=12345)) if use_z and val else None
     with torch.no_grad():
         Xt = enc.features(Gt)
         Xv = enc.features(Gv) if val else None
@@ -171,34 +265,46 @@ def pretrain(ec, train, val, n_channels, device="cpu", verbose=True):
               f"{Gt.shape[1]} yr; {ec.seeds} seeds x {ec.steps} steps, batch {ec.batch}, "
               f"lr {ec.lr}", flush=True)
 
-    def loss_fn(net, X, T, M):
-        r2 = ((net(X)[0] - T) ** 2).mean(-1)
-        return (r2 * M).sum() / M.sum()
+    def latent(net, ctx, sample):
+        if not use_z:
+            return None, None
+        mu, sd = net.cnp(enc.context_points(*ctx))
+        return (mu + sd * torch.randn_like(sd) if sample else mu), cnp_kl(mu, sd).mean()
 
+    def loss_fn(net, X, T, M, ctx=None, sample=False):
+        z, kl = latent(net, ctx, sample)
+        r2 = ((net(X, z)[0] - T) ** 2).mean(-1)
+        mse = (r2 * M).sum() / M.sum()
+        return mse, kl
+
+    items_t = list(train)
     for seed in range(len(enc.nets)):
         t0 = time.time()
         torch.manual_seed(seed)               # fresh default init per seed, as in the study
         gen = torch.Generator().manual_seed(seed)
-        net = GSATTransformer(enc.n_feat, n_out, ec.hidden, ec.layers, ec.heads,
-                              ec.ff_mult, ec.dropout).to(device)
+        net = enc.new_net().to(device)
         enc.nets[seed] = net
         net.train()
         opt = torch.optim.AdamW(net.parameters(), lr=ec.lr, weight_decay=ec.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, ec.steps)
         best, best_state, run, v = float("inf"), None, [], float("nan")
         for step in range(1, ec.steps + 1):
-            idx = torch.multinomial(p, ec.batch, replacement=True, generator=gen).to(device)
-            loss = loss_fn(net, Xt[idx], Tt[idx], Mt[idx])
+            idx = torch.multinomial(p, ec.batch, replacement=True, generator=gen)
+            ctx = (tuple(x.to(device) for x in sampler.batch([items_t[i] for i in idx.tolist()]))
+                   if use_z else None)
+            idx = idx.to(device)
+            mse, kl = loss_fn(net, Xt[idx], Tt[idx], Mt[idx], ctx, sample=True)
+            loss = mse if kl is None else mse + cc.kl_weight * kl
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), ec.grad_clip)
             opt.step()
             sched.step()
-            run.append(loss.item())
+            run.append(mse.item())
             if val and (step % ec.val_every == 0 or step == ec.steps):
                 net.eval()
                 with torch.no_grad():
-                    v = float(loss_fn(net, Xv, Tv, Mv))
+                    v = float(loss_fn(net, Xv, Tv, Mv, Cv)[0])
                 net.train()
                 if v < best:
                     best = v
@@ -218,7 +324,29 @@ def pretrain(ec, train, val, n_channels, device="cpu", verbose=True):
     enc.eval()
     if val and verbose:
         with torch.no_grad():
-            r2 = ((enc(Gv)[0].flatten(2) - Tv) ** 2).mean(-1)
+            z = enc.posterior(*Cv)[0] if use_z else None
+            r2 = ((enc(Gv, z)[0].flatten(2) - Tv) ** 2).mean(-1)
             print(f"[encoder] ensemble held-out RMSE "
                   f"{float(((r2 * Mv).sum() / Mv.sum()).sqrt()):.3f} (normalised units)")
     return enc
+
+
+@torch.no_grad()
+def z_separation(enc, items, sampler, n_ctx=8, device="cpu"):
+    """How well z_cnp tells ESMs apart: mu of `n_ctx` context sets per ESM
+    (other trajectories of it), per seed: the ratio of the between-ESM std of
+    the ESM means to the within-ESM std (> 1: the ESMs are separated).
+    Returns {seed: ratio} and the ESM means [n_esm, seeds, z_dim]."""
+    esms = sorted({t["esm"] for t in items})
+    rng = np.random.default_rng(0)
+    mus = []
+    for e in esms:
+        pick = [t for t in items if t["esm"] == e]
+        sel = [pick[int(i)] for i in rng.integers(0, len(pick), n_ctx)]
+        ctx = tuple(x.to(device) for x in sampler.batch(sel, fixed_seed=int(rng.integers(1 << 30))))
+        mus.append(enc.posterior(*ctx)[0])                      # [n_ctx, S, z]
+    mu = torch.stack(mus)                                        # [E, n_ctx, S, z]
+    means = mu.mean(1)
+    between = means.std(0).norm(dim=-1)                          # [S]
+    within = mu.std(1).mean(0).norm(dim=-1)
+    return {i: float(between[i] / within[i].clamp(min=1e-8)) for i in range(mu.shape[2])}, means

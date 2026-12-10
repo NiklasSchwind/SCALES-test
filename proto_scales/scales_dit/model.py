@@ -35,6 +35,19 @@ context-offset augmentation, block-wise sampling. What replaces the SSM: the
 baseline comes from the GSAT Transformer, there is no z and no encoder of the
 field history: the forecast starts from the field context alone.
 
+Several ESMs (`cnp.z_dim` > 0): z_cnp is inferred from a context set of the
+ESM's own months (`GSATEncoder.posterior`) and conditions the baseline
+(stage 1, see gsat_encoder.py) and the DiT: the mean of q(z_cnp) of every
+encoder seed, through an MLP, is added to the diffusion-time embedding, so it
+drives every block's adaLN (as a class label does in a DiT; the old
+multi_esm_model `ESMDiT1D`). It is one vector per sample, computed once from
+the true history, so ESM identity cannot drift when later blocks run on
+generated context. The last layer is zero-initialised. In training the
+context set comes from another trajectory of the same ESM (the dataset's
+`CNPContextSampler`); at inference it is the history passed to
+`sample`/`sample_blocks` (its last `cnp.context_len` months), which therefore
+should be longer than the DiT context: `history_len`.
+
 Why no GSAT summaries in the conditioning by default (`cond: [baseline]`): with
 GSAT in the conditioning the SSM+DiT took a shortcut from the instantaneous
 GSAT that did not transfer to held-out scenarios (SOO in SSP126). The encoder
@@ -78,6 +91,31 @@ def baseline_months(base, st, T):
     pi = (m % MONTHS) if P == MONTHS else torch.zeros_like(m)
     flat = base.reshape(B, Y * P, C)
     return torch.gather(flat, 1, (yi * P + pi).unsqueeze(-1).expand(-1, -1, C))
+
+
+class ESMDiT(DiT1D):
+    """`DiT1D` whose adaLN vector is t_embed(t) + esm_embed(z), z [B, esm_dim]."""
+
+    def __init__(self, in_channels, cond_dim, max_len, esm_dim, **kw):
+        super().__init__(in_channels, cond_dim, max_len, **kw)
+        hidden = self.x_embed.out_features
+        self.esm_embed = nn.Sequential(nn.Linear(esm_dim, hidden), nn.SiLU(),
+                                       nn.Linear(hidden, hidden))
+        nn.init.zeros_(self.esm_embed[-1].weight)
+        nn.init.zeros_(self.esm_embed[-1].bias)
+
+    def forward(self, x, t_diff, cond, mask, esm=None):
+        if esm is None:
+            raise ValueError("a multi-ESM DiT needs z_cnp")
+        B, T, _ = x.shape
+        if T > self.max_len:
+            raise ValueError(f"sequence length {T} exceeds max_len {self.max_len}")
+        h = self.x_embed(torch.cat([x, mask], dim=-1))
+        h = h + self.pos_embed[:, :T] + self.cond_embed(cond)
+        c = self.t_embed(t_diff) + self.esm_embed(esm)
+        for blk in self.blocks:
+            h = blk(h, c)
+        return self.final(h, c)
 
 
 def context_choices(dc):
@@ -177,9 +215,37 @@ class ScalesDiT(nn.Module):
             for p in self.encoder.parameters():
                 p.requires_grad = False
         self.cond = Conditioning(dc, y_dim, encoder.h_dim)
-        self.dit = DiT1D(self.C, dc.cond_dim, self.window, hidden=dc.hidden,
-                         depth=dc.depth, heads=dc.heads, mlp_ratio=dc.mlp_ratio,
-                         dropout=dc.dropout)
+        kw = dict(hidden=dc.hidden, depth=dc.depth, heads=dc.heads, mlp_ratio=dc.mlp_ratio,
+                  dropout=dc.dropout)
+        self.multi_esm = encoder.z_dim > 0
+        if self.multi_esm:
+            self.cnp_len = cfg.cnp.context_len
+            self.dit = ESMDiT(self.C, dc.cond_dim, self.window, encoder.esm_dim, **kw)
+        else:
+            self.cnp_len = 0
+            self.dit = DiT1D(self.C, dc.cond_dim, self.window, **kw)
+
+    @property
+    def history_len(self):
+        """Months of history `sample_blocks` should get: the DiT context, or
+        the CNP context set if longer (multi-ESM)."""
+        return max(self.context_len, self.cnp_len)
+
+    def esm_latent(self, ctx):
+        """z_cnp from a context set (field [B, L, C], g [B, Y], st [B]):
+        q's mean of every seed [B, seeds, z_dim], or None (one ESM)."""
+        if not self.multi_esm:
+            return None
+        if ctx is None:
+            raise ValueError("a multi-ESM model needs a context set for z_cnp")
+        grad = torch.enable_grad() if (self.training and not self.freeze_encoder) else torch.no_grad()
+        with grad:
+            return self.encoder.posterior(*ctx)[0]
+
+    def _dit(self, x, t, cond, mask, z):
+        if self.multi_esm:
+            return self.dit(x, t, cond, mask, z.flatten(1))
+        return self.dit(x, t, cond, mask)
 
     def train(self, mode=True):
         super().train(mode)
@@ -207,20 +273,26 @@ class ScalesDiT(nn.Module):
         return x + base
 
     @torch.no_grad()
-    def set_residual_scale(self, items, batch=16):
+    def set_residual_scale(self, items, batch=16, sampler=None):
         """res_sd from training trajectories (dicts with field [T, C], g [Y]):
-        the std of field - baseline per calendar month and channel."""
+        the std of field - baseline per calendar month and channel.
+        Multi-ESM: the baseline with z_cnp from a context set of another
+        trajectory of the same ESM (`sampler`)."""
         if not self.residual_norm:
             return None
         dev = self.res_sd.device
         s1 = torch.zeros(MONTHS, self.C, dtype=torch.float64, device=dev)
         s2, n = torch.zeros_like(s1), torch.zeros(MONTHS, 1, dtype=torch.float64, device=dev)
         for i in range(0, len(items), batch):
-            for t in items[i:i + batch]:
+            for j, t in enumerate(items[i:i + batch]):
                 f = torch.as_tensor(t["field"], device=dev)
                 g = torch.as_tensor(t["g"], dtype=torch.float32, device=dev)[None]
-                base = baseline_months(self.encoder(g)[0], torch.zeros(1, dtype=torch.long,
-                                                                       device=dev), f.shape[0])[0]
+                z = None
+                if self.multi_esm:
+                    ctx = tuple(x.to(dev) for x in sampler.batch([t], fixed_seed=i + j))
+                    z = self.encoder.posterior(*ctx)[0]
+                base = baseline_months(self.encoder(g, z)[0], torch.zeros(1, dtype=torch.long,
+                                                                          device=dev), f.shape[0])[0]
                 r = (f - base).double().view(-1, MONTHS, self.C)          # whole years
                 s1 += r.sum(0)
                 s2 += (r ** 2).sum(0)
@@ -239,12 +311,12 @@ class ScalesDiT(nn.Module):
         self.u_mean.fill_(float(np.asarray(u_scaler.mean_).reshape(-1)[0]))
         self.u_std.fill_(float(np.asarray(u_scaler.std_).reshape(-1)[0]))
 
-    def encode(self, g, st, T):
+    def encode(self, g, st, T, z=None):
         """Monthly baseline [B, T, C] and encoder state (or None) for months
-        st .. st+T-1 of the trajectory."""
+        st .. st+T-1 of the trajectory; z: z_cnp (multi-ESM)."""
         ctx = torch.no_grad() if self.freeze_encoder else torch.enable_grad()
         with ctx:
-            base_y, h_y = self.encoder(g)
+            base_y, h_y = self.encoder(g, z)
         base = baseline_months(base_y, st, T)
         h = monthly(h_y, st, T) if self.cond.use_h else None
         return base, h
@@ -275,7 +347,7 @@ class ScalesDiT(nn.Module):
     def forward(self, *args, **kwargs):
         return self.loss(*args, **kwargs)
 
-    def flow_loss(self, x_win, base_win, h_win, start_month, n_ctx, t=None):
+    def flow_loss(self, x_win, base_win, h_win, start_month, n_ctx, t=None, z=None):
         """Flow matching on one window: the first n_ctx months are clean
         context, the rest is generated and scored."""
         B, n_total, _ = x_win.shape
@@ -293,16 +365,19 @@ class ScalesDiT(nn.Module):
         x1 = torch.randn_like(x_win)
         tb = t.view(B, 1, 1)
         x_in = mask * x_win + (1.0 - mask) * ((1.0 - tb) * x_win + tb * x1)
-        pred = self.dit(x_in, t * TIME_EMBED_SCALE, cond, mask)
+        pred = self._dit(x_in, t * TIME_EMBED_SCALE, cond, mask, z)
         gen = 1.0 - mask
         return (((pred - (x1 - x_win)) ** 2) * gen).sum() / (gen.sum() * self.C)
 
-    def loss(self, field, g, st, block_idx=(0,), t=None, n_ctx=None, return_parts=False):
+    def loss(self, field, g, st, block_idx=(0,), t=None, n_ctx=None, return_parts=False,
+             cnp_field=None, cnp_g=None, cnp_st=None):
         """Mean flow loss over the blocks in `block_idx`. Context per block:
-        random (training) or `n_ctx` / context_len (evaluation, or when given)."""
+        random (training) or `n_ctx` / context_len (evaluation, or when given).
+        Multi-ESM: the context set for z_cnp (cnp_field [B, L, C], cnp_g, cnp_st)."""
         B, W, _ = field.shape
         n_fut = W - self.context_len
-        base, h = self.encode(g, st, W)
+        z = self.esm_latent(None if cnp_field is None else (cnp_field, cnp_g, cnp_st))
+        base, h = self.encode(g, st, W, z)
         x = self.to_dit(field, base, st)
         terms, parts = [], {}
         for b in block_idx:
@@ -311,7 +386,7 @@ class ScalesDiT(nn.Module):
             L = n_ctx if n_ctx is not None else (
                 self.draw_context() if self.training else self.context_len)
             d = self.flow_loss(x[:, win], base[:, win], None if h is None else h[:, win],
-                               (st + w0) % MONTHS, L, t)
+                               (st + w0) % MONTHS, L, t, z)
             terms.append(d)
             parts[f"flow_blk{int(b)}"] = d.detach()
         total = torch.stack(terms).mean()
@@ -325,7 +400,7 @@ class ScalesDiT(nn.Module):
 
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def _sample_window(self, cond, x_ctx, n_gen, n_steps, generator):
+    def _sample_window(self, cond, x_ctx, n_gen, n_steps, generator, z=None):
         B, n_ctx, _ = x_ctx.shape
         n_total = n_ctx + n_gen
         mask = self._mask(B, n_total, n_ctx, x_ctx.device)
@@ -334,14 +409,14 @@ class ScalesDiT(nn.Module):
         x = mask * obs + (1.0 - mask) * x
         ts = torch.linspace(1.0, 0.0, n_steps + 1, device=x_ctx.device)
         for i in range(n_steps):
-            v = self.dit(x, ts[i].repeat(B) * TIME_EMBED_SCALE, cond, mask)
+            v = self._dit(x, ts[i].repeat(B) * TIME_EMBED_SCALE, cond, mask, z)
             x = x - (ts[i] - ts[i + 1]) * v
             x = mask * obs + (1.0 - mask) * x
         return x[:, n_ctx:]
 
     @torch.no_grad()
     def sample(self, field_ctx, g, ctx_start, n_fut, n_steps=None, generator=None,
-               return_baseline=False, field_fut_true=None):
+               return_baseline=False, field_fut_true=None, z=None):
         """
         field_ctx [B, L, 2R] normalised: the months before the forecast start
         (the last context_len are used), or None / L = 0 to start from the
@@ -352,7 +427,9 @@ class ScalesDiT(nn.Module):
         forcing, every block's context is the true field instead of the
         generated one (diagnostic). Returns the generated field
         [B, n_fut, 2R] (normalised), plus the monthly baseline over the
-        forecast with `return_baseline`.
+        forecast with `return_baseline`. Multi-ESM: z_cnp from the last
+        `cnp.context_len` months of field_ctx (all of it if shorter), unless
+        `z` [B, seeds, z_dim] is given.
         """
         B = g.shape[0]
         dev = g.device
@@ -363,7 +440,13 @@ class ScalesDiT(nn.Module):
         if g.shape[1] < need_y:
             raise ValueError(f"g covers {g.shape[1]} yr, the forecast needs {need_y}")
         n_steps = self.n_flow_steps if n_steps is None else int(n_steps)
-        base, h = self.encode(g, s0, n_c0 + n_fut)
+        if self.multi_esm and z is None:
+            if L == 0:
+                raise ValueError("multi-ESM sampling needs a history (for z_cnp) or z")
+            n_z = min(L, self.cnp_len)
+            z = self.esm_latent((field_ctx[:, -n_z:].to(dev), g,
+                                 torch.as_tensor(ctx_start, device=dev).long().expand(B) + (L - n_z)))
+        base, h = self.encode(g, s0, n_c0 + n_fut, z)
         hist = base.new_zeros(B, 0, self.C)
         if n_c0:
             hist = self.to_dit(field_ctx[:, -n_c0:].to(dev), base[:, :n_c0], s0)
@@ -382,7 +465,7 @@ class ScalesDiT(nn.Module):
             cond = self.cond(base[:, win], None if h is None else h[:, win],
                              ctx, n_c + n_gen, (s0 + w0) % MONTHS)
             hist = torch.cat([hist, self._sample_window(cond, ctx, n_gen, n_steps,
-                                                        generator)], dim=1)
+                                                        generator, z)], dim=1)
         fut = self.from_dit(hist[:, n_c0:], base[:, n_c0:], s0 + n_c0)
         return (fut, base[:, n_c0:]) if return_baseline else fut
 
@@ -429,7 +512,9 @@ class ScalesDiT(nn.Module):
         from the baseline alone). `enc_months` is accepted and ignored: there
         is no field encoder. Teacher forcing with tas_fut_true / pr_fut_true.
         Returns (tas, pr[, tas_base, pr_base]), each [B, len(u_fut), y_dim];
-        the baseline is the monthly forced response.
+        the baseline is the monthly forced response. Multi-ESM: z_cnp is
+        inferred from the history (its last cnp.context_len months), so pass
+        at least `history_len` months.
         """
         g, st = self.gsat_path(u_pre, u_ctx, u_fut, start_month)
         field_ctx = torch.cat([tas_ctx, pr_ctx], dim=-1)
@@ -455,23 +540,30 @@ class ScalesDiT(nn.Module):
             start_month = 0 if u_pre is None else u_pre.shape[1] % MONTHS
         g, st = self.gsat_path(u_pre, u_hist, u_fut, start_month)
         H = u_fut.shape[1]
-        base, _ = self.encode(g, st + u_hist.shape[1], H)
+        z = None
+        if self.multi_esm:
+            L = tas_hist.shape[1]
+            n_z = min(L, self.cnp_len)
+            hist = torch.cat([tas_hist, pr_hist], dim=-1)[:, -n_z:]
+            z = self.esm_latent((hist, g, st + (L - n_z)))
+        base, _ = self.encode(g, st + u_hist.shape[1], H, z)
         Y = H // MONTHS
         ann = base[:, :Y * MONTHS].reshape(base.shape[0], Y, MONTHS, self.C).mean(2)
         return ann[..., :self.y_dim], ann[..., self.y_dim:]
 
     @torch.no_grad()
-    def forced(self, g, annual=True):
+    def forced(self, g, annual=True, z=None):
         """Forced response of GSAT paths g [B, Y] (normalised): [B, Y, C]
-        annual means, or [B, Y, P, C] per calendar month with annual=False."""
-        base = self.encoder(g)[0]
+        annual means, or [B, Y, P, C] per calendar month with annual=False.
+        z: z_cnp [B, seeds, z_dim] (multi-ESM; see `esm_latent`)."""
+        base = self.encoder(g, z)[0]
         return base.mean(2) if annual else base
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 def build_model(cfg, y_dim, encoder=None):
     if encoder is None:
-        encoder = GSATEncoder.from_config(cfg.encoder, 2 * y_dim)
+        encoder = GSATEncoder.from_config(cfg.encoder, 2 * y_dim, cfg.cnp)
     return ScalesDiT(cfg, encoder, y_dim)
 
 

@@ -1,0 +1,22 @@
+# Multi-ESM scales_dit: five ESMs, SSP126 held out (not in the scenario list),
+# residual DiT around the GSAT-transformer baseline, z_cnp per ESM.
+# Everything not set here is the default (configs/default.yaml).
+#   torchrun --nproc_per_node=4 -m proto_scales.scales_dit.train \
+#       --config proto_scales/scales_dit/configs/multi_esm.yaml --set train.tag=multi_ho_ssp126
+data:
+  esms: [ACCESS-ESM1-5, CanESM5, IPSL-CM6A-LR, MIROC6, MPI-ESM1-2-LR]
+  # the single-ESM list (TRAIN_SCENARIOS); scenarios an ESM lacks are skipped.
+  # ssp119 (4 ESMs) is left out: close to the held-out SSP126.
+  scenarios: [ssp585, esm-1pct-brch-1000pgc-from-025, esm-1pct-brch-750pgc-from-025,
+              esm-1pct-brch-2000pgc-from-025, ssp460, ssp245, ssp534-over, abrupt-4xco2,
+              flat10-cdr-from-025, flat10-zec-from-025, flat10-from-025, ssp370]
+encoder:
+  clock: [cum]
+cnp:
+  z_dim: 4               # per encoder seed; the DiT reads all seeds' (3 x 4)
+  context_len: 600       # months (50 yr); give sample_blocks at least this much history
+  kl_weight: 0.001
+train:
+  stride: 37
+  samples_per_epoch: 8000   # 1000 steps of batch 8 per epoch
+  epochs: 150

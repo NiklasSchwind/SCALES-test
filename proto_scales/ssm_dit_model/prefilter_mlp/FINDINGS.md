@@ -452,3 +452,199 @@ python -m proto_scales.ssm_dit_model.eval_elbo_dit_bias --run_dir <RUN> \
 python -m proto_scales.ssm_dit_model.ens_mean_bias --eval_dir <RUN>/eval_bias_<ckpt>
 ```
 `--max_trajs` caps the total over all scenarios, not per scenario.
+
+# Addendum: ctx_offset_std 0.2, seasonal cycle, scales_dit and ScalesMesh on our metric (2026-12-09)
+
+## ctx_offset_std 0.2 (SSM + DiT, SSP126 held out)
+
+Same as the dropout run, `--ctx_offset_std 0.2`. DiT free fails 46 tas
+regions (no dropout 47, baseline alone 40). The northern-land cold dip is
+smaller but not gone; free - emit after year 200 (K):
+
+| region | no dropout | dropout 0.1 | + ctx_offset_std 0.2 |
+|---|---|---|---|
+| WCE | -0.14 | -0.13 | -0.10 |
+| RAR | -0.14 | -0.13 | -0.10 |
+
+The first-decade correction from the context is kept.
+
+## The normalised fields keep the seasonal cycle
+
+The per-region standard scaling does not remove the mean seasonal cycle:
+about 96 % (median) of the normalised tas variance is seasonal (pr about
+70 %). Internal variability is about 0.17 normalised units (median, down
+to 0.04). An annual-level error of 0.1 K is therefore almost invisible in
+the DiT's flow loss, and a DiT trained in these units copies its context
+level instead of learning it. `scales_dit` (below) generates the residual
+around a per-calendar-month baseline, scaled per channel and calendar month
+(`dit.residual_norm`).
+
+## scales_dit
+
+New package `proto_scales/scales_dit` (config in `configs/default.yaml`,
+overrides with `--set`): stage 1 trains the GSAT transformer of this study
+(3 seeds, causal, the path summaries above) as the baseline, per calendar
+month; stage 2 trains the DiT on the residual, with random context length
+(1-10 yr) and no context with p 0.2, as in the old ScalesMesh DiT. The
+inference API is that of the SSM + DiT (`load_scales_dit_annual`,
+`sample_blocks`, `ssm_mean`), so `eval_elbo_dit_bias` evaluates its runs
+unchanged ("SSM emit" is then the transformer baseline).
+
+First run (annual baseline, the first code version), SSP126 held out: the
+DiT follows the baseline. SOO is good; TIB is about -0.25 K from 2080, the
+known GSAT-only error (this study: -0.33 for every model). Running now: full
+field generation (`dit.residual=false`, `dit.cond=[hidden]`, encoder trained
+end to end), `train.stride=37`.
+
+Training time: an epoch is every window at the stride (7 months by default),
+about 3000 steps per epoch on the full data; 130 epochs were about 400k
+steps (ScalesMesh: at most 25k). Use `train.stride=37` and fewer epochs.
+
+## ScalesMesh DiT on our metric
+
+`eval_scalesmesh.py` scores the published SCALES-MESH v1.0 emulations
+(Zenodo record 23034786, emulated_data.zip; only the needed file is
+fetched) with our metric. ACCESS-ESM1-5 SSP126, 195 samples (5 per member)
+against the 39 local members, results in `results/scalesmesh_ssp126/`:
+
+| | tas failing (of 58) | median \|sb\| |
+|---|---|---|
+| ScalesMesh DiT (full field, GMT encoder with elapsed time) | 47 | 0.165 K |
+| SSM + DiT, DiT free (dropout, ctx_offset_std 0.2) | 46 | |
+| SSM baseline | 40 | |
+| GSAT transformer (this study, held out) | 42 | 0.13 K |
+
+30-yr mean bias (K), centred on:
+
+| region | 1990 | 2050 | 2100 | 2150 | 2200 | 2250 |
+|---|---|---|---|---|---|---|
+| RFE | +0.06 | -0.17 | -0.34 | -0.46 | -0.28 | -0.07 |
+| NEN | +0.01 | -0.05 | -0.14 | -0.41 | -0.28 | -0.14 |
+| TIB | +0.03 | -0.01 | -0.17 | -0.28 | -0.16 | -0.06 |
+| MED | +0.03 | -0.05 | -0.15 | -0.28 | -0.16 | -0.06 |
+| WCE | +0.00 | -0.05 | -0.16 | -0.24 | -0.17 | -0.04 |
+| SOO | -0.00 | +0.04 | +0.06 | +0.05 | +0.09 | +0.08 |
+| BOB | +0.01 | -0.04 | -0.08 | -0.06 | +0.03 | +0.06 |
+
+- The same signature as our models: no bias in the historical period, a
+  cold dip over northern land and Asia from about 2080 to 2220. SOO and BOB
+  pass (+0.09).
+- The paper's per-region NMAE (annual, whole trajectory including the
+  historical period, against pattern scaling) does not show this; the
+  sustained bias does.
+- pr: 57 of 58 fail, but pr has no threshold, only the noise floor (39
+  members make it small), so the count says little.
+- Caveat: the record's metadata.json describes only the SSP245 arrays (a
+  5-ESM checkpoint with SSP126 in training, test SSP245). Which checkpoint
+  made the SSP126 file is not documented there.
+
+## Consequences
+
+- Neither the residual design nor full-field generation removes the
+  northern-land error: every GSAT-driven emulator tested (MLP, transformer,
+  SSM, SSM + DiT, ScalesMesh DiT) has it. About 40-47 failing tas regions
+  on held-out SSP126 is the current GSAT-only level, not a defect of the
+  SSM + DiT.
+- What could move it is information beyond GSAT (e.g. aerosol or CO2
+  forcing as encoder inputs).
+- Next: the running scales_dit full-field run as the direct comparison,
+  then a production setup to build the multi-ESM version on.
+
+```
+python -m proto_scales.ssm_dit_model.prefilter_mlp.eval_scalesmesh \
+    --model_path <data>/ACCESS-ESM1-5 --scenario ssp126 \
+    --out proto_scales/ssm_dit_model/prefilter_mlp/results/scalesmesh_ssp126
+```
+
+# Addendum: scales_dit residual vs full field, SSP126 held out (2026-12-10)
+
+## Runs
+
+Both 100 epochs (50 were not enough for abrupt-4xco2), `train.stride=37`,
+monthly baseline, residual scaling, random context, `encoder.clock=[cum]`,
+the 11 training scenarios of `train_scenarios.txt` (SSP126 held out; with
+abrupt-4xco2, without ssp460 and 1pctco2):
+
+- residual: `scales_dit_20261210_100047_ho_ssp126`, DiT around the frozen
+  GSAT-transformer baseline, `dit.cond=[baseline]`.
+- full field: `scales_dit_20261210_084319_ho_ssp126`, `dit.residual=false`,
+  `dit.cond=[hidden]`, encoder trained by the DiT loss
+  (`encoder.freeze=false`, `encoder.finetune_weight=0`). Its "SSM emit"
+  curve (57 failing) is meaningless: the baseline head no longer matches the
+  changed encoder.
+
+Multi-GPU runs needed `find_unused_parameters=True` in DDP (the field memory
+gets no gradient in steps without context); fixed in `scales_dit/train.py`.
+
+Evaluation: `eval_elbo_dit_bias`, all 39 local ACCESS SSP126 members, start
+2010, 10 samples per member, epoch 100; `eval_bias_latest_39/` in each run.
+
+## Results
+
+tas, 39 members:
+
+| | failing (of 58) | median \|sb\| |
+|---|---|---|
+| residual: baseline | 50 | 0.149 K |
+| residual: DiT free | 49 | 0.148 K |
+| residual: DiT tf | 35 | 0.117 K |
+| full field: DiT free | 52 | 0.176 K |
+| full field: DiT tf | 46 | 0.156 K |
+| ScalesMesh DiT | 47 | 0.165 K |
+
+| region | residual baseline | residual DiT free | full DiT free | ScalesMesh | floor |
+|---|---|---|---|---|---|
+| SOO | +0.11 | +0.12 | +0.12 | +0.09 | 0.03 |
+| BOB | +0.16 | +0.14 | +0.17 | +0.09 | 0.02 |
+| SAS | +0.21 | +0.18 | +0.21 | -0.13 | 0.03 |
+| TIB | -0.38 | -0.39 | -0.38 | -0.29 | 0.04 |
+| RFE | -0.56 | -0.52 | -0.55 | -0.47 | 0.09 |
+| WCE | -0.27 | -0.21 | -0.28 | -0.26 | 0.09 |
+| RAR | -0.25 | -0.25 | -0.46 | -0.28 | 0.14 |
+| EAS | -0.22 | -0.22 | -0.33 | -0.28 | 0.05 |
+| NEU | +0.29 | +0.48 | +0.31 | -0.21 | 0.13 |
+| GIC | +0.20 | +0.39 | +0.36 | -0.27 | 0.17 |
+
+pr, median |sb| (mm/day), DiT free: residual 0.078, full field 0.087,
+ScalesMesh 0.052; BOB -0.26 / -0.38 / -0.38.
+
+- Residual is better than full field: 49 vs 52 failing, lower median, smaller
+  |sb| in 36 of 58 regions; full field is worse in RAR and EAS. pr too.
+- The northern-land cold bias (TIB, RFE, WCE) is the same in both and in
+  ScalesMesh: not a question of baseline vs full field.
+- The residual DiT adds about +0.2 K in NEU and GIC over its baseline, in
+  free and tf alike (so not exposure bias). To check.
+- Not directly comparable with the SSM + DiT numbers above (40 / 46 with 10
+  members): more members give a lower noise floor, so more failing regions.
+
+## Why ScalesMesh is still slightly better in some regions
+
+ScalesMesh's advantage is small and not uniform: 47 vs 49 failing, but a
+higher tas median (0.165 vs 0.148 K) and better than our residual DiT free in
+only 26 of 58 regions. It is better in BOB, SAS, TIB, RFE and pr. Candidates,
+most likely first:
+
+1. SSP126 may have been in its training. The record's metadata (for the
+   SSP245 file) lists SSP126 among the training scenarios; the checkpoint of
+   the SSP126 file is not documented. In-sample, the GSAT transformer fails
+   only 3-5 regions, so this alone could explain the difference.
+2. Five ESMs pooled in training (shared normalisation): more data and
+   different response patterns may regularise the forced response.
+3. Scenario set: ScalesMesh has 1pctco2 and ssp460 and no abrupt-4xco2. The
+   idealised runs corrupt the aerosol-sensitive regions (BOB/SAS, addendum
+   above), and abrupt-4xco2 is the most extreme.
+4. Model details: context up to 39 yr (ours 10), signed cube root for pr
+   (likely why its pr is better), DDPM v-prediction.
+5. Evaluation: generated from 1850 instead of conditioned on each member up
+   to 2010 (both scored from 2015).
+
+Elapsed time `t` is unlikely: the calendar test above gave 43 vs 42 failing
+held out (BOB +0.13 vs +0.11, SAS worse).
+
+Cheap tests: ask which checkpoint produced the SSP126 file (1); stage 1 of
+scales_dit with the ScalesMesh scenario set (3, minutes); (2) is tested by
+the multi-ESM setup.
+
+## Next
+
+Production setup: residual scales_dit, extended to several ESMs.

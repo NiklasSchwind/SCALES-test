@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+
+# written by setuptools-scm at install time (pyproject.toml: version_file); never commit
+proto_scales/_version.py

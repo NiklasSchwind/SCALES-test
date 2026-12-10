@@ -22,6 +22,10 @@ dit      the DiT settings of the current SSM+DiT runs (2026-12-09): residual
          of training blocks without context; and a monthly baseline.
 train    400 epochs, batch 8, lr 1e-4, weight decay 1e-4, 500 warm-up steps,
          EMA 0.999, stride 7.
+cnp      off (z_dim 0): a single ESM. For several ESMs (data.esms), z_cnp
+         (dim z_dim per encoder seed) is inferred from a context set of the
+         ESM's own months and conditions the GSAT encoder (input and FiLM)
+         and the DiT (adaLN); see configs/multi_esm.yaml and model.py.
 """
 
 import ast
@@ -47,6 +51,7 @@ DATA_PATHS = {
 @dataclass
 class DataConfig:
     esm: str = "ACCESS-ESM1-5"
+    esms: List[str] = field(default_factory=list)   # several ESMs; empty = [esm]
     cluster: str = "IIASA"                    # key of DATA_PATHS
     path: Optional[str] = None                # overrides cluster; may contain {model}
     scenarios: List[str] = field(default_factory=lambda: list(TRAIN_SCENARIOS))
@@ -55,9 +60,12 @@ class DataConfig:
     max_members: Optional[int] = None         # per scenario; None = all
     cache: Optional[str] = None               # pickle of the loaded trajectories
 
-    def data_path(self):
+    def esm_list(self):
+        return list(self.esms) or [self.esm]
+
+    def data_path(self, esm=None):
         p = self.path or DATA_PATHS[self.cluster]
-        return p.format(model=self.esm)
+        return p.format(model=esm or self.esm_list()[0])
 
     def train_scenarios(self):
         out = list(dict.fromkeys(self.scenarios + self.add_scenarios))
@@ -128,6 +136,25 @@ class DiTConfig:
 
 
 @dataclass
+class CNPConfig:
+    """
+    ESM latent z_cnp (multi-ESM runs). q(z_cnp | context) = N(mu, sigma^2)
+    from a context set of months of the ESM's own output: each point is one
+    month (normalised tas and pr of all regions, the year's GSAT, calendar
+    month), through a shared MLP, mean-aggregated. In training the context is
+    a random `context_len` window of ANOTHER trajectory of the same ESM, so
+    z_cnp can only carry what the ESM's runs share; at inference it is the
+    history given to the model (its last `context_len` months).
+    """
+    z_dim: int = 0                            # per encoder seed; 0 = off (one ESM)
+    context_len: int = 600                    # months
+    r_dim: int = 128
+    hidden: int = 256
+    sigma_min: float = 0.1
+    kl_weight: float = 1e-3                   # stage 1: KL(q || N(0, I)) per member
+
+
+@dataclass
 class TrainConfig:
     horizon: int = 1200                       # months of future per training window
     blocks_per_step: int = 2
@@ -143,6 +170,9 @@ class TrainConfig:
     ckpt_every: int = 10
     log_every: int = 100
     seed: int = 0
+    # cap an epoch at this many windows (None = every window at the stride):
+    # with several ESMs the window count, and so the epoch, grows a lot
+    samples_per_epoch: Optional[int] = None
     out_root: str = "outputs_scales_dit"
     tag: str = ""
     weights: Optional[str] = None             # warm start of the whole model
@@ -153,6 +183,7 @@ class Config:
     data: DataConfig = field(default_factory=DataConfig)
     encoder: EncoderConfig = field(default_factory=EncoderConfig)
     dit: DiTConfig = field(default_factory=DiTConfig)
+    cnp: CNPConfig = field(default_factory=CNPConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
 
     def to_dict(self):

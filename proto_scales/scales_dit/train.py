@@ -19,6 +19,10 @@ directory and is what `load_scales_dit` rebuilds the model from.
 Run directory (<train.out_root>/scales_dit_<time>[_<tag>]):
     config.yaml, train_scenarios.txt, regions.txt, y_scaler.out, pr_scaler.out,
     encoder.pt (stage 1), model_out (best EMA), checkpoints/.
+Several ESMs (z_cnp, see model.py):
+    torchrun --nproc_per_node=4 -m proto_scales.scales_dit.train \
+        --config proto_scales/scales_dit/configs/multi_esm.yaml --set train.tag=multi_ho_ssp126
+
 To reuse a pre-trained encoder (skip stage 1): --set encoder.weights=<run>/encoder.pt.
 Its outputs are in that run's normalised units: keep the same data, scenarios
 and split (the scalers are refit and compared with the ones next to it).
@@ -37,9 +41,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from proto_scales.scales_dit.config import load_config
-from proto_scales.scales_dit.data import (WindowDataset, fit_scalers, load_members, prepare,
-                                          split_members)
-from proto_scales.scales_dit.gsat_encoder import GSATEncoder, pretrain
+from proto_scales.scales_dit.data import (CNPContextSampler, WindowDataset, fit_scalers,
+                                          load_members, prepare, split_members)
+from proto_scales.scales_dit.gsat_encoder import GSATEncoder, pretrain, z_separation
 from proto_scales.scales_dit.model import build_model
 from proto_scales.ssm_dit_model.annual_dit_training import ModelEMA
 
@@ -82,20 +86,31 @@ def check_scalers(src_dir, run_dir):
                   "normalised units (different data, scenarios or split)")
 
 
-def stage1(cfg, tr_items, va_items, n_channels, run_dir, device, is_main, distributed):
+def stage1(cfg, tr_items, va_items, n_channels, run_dir, device, is_main, distributed,
+           sampler=None):
     """Pre-train (main rank) or load the GSAT encoder; every rank returns it."""
     path = cfg.encoder.weights or os.path.join(run_dir, "encoder.pt")
     if cfg.encoder.weights is None and is_main:
-        enc = pretrain(cfg.encoder, tr_items, va_items, n_channels, device=device)
+        enc = pretrain(cfg.encoder, tr_items, va_items, n_channels, device=device,
+                       cc=cfg.cnp, sampler=sampler)
         torch.save(enc.state_dict(), path)
         print(f"[encoder] saved {path}")
     barrier(distributed)
-    enc = GSATEncoder.from_config(cfg.encoder, n_channels)
+    enc = GSATEncoder.from_config(cfg.encoder, n_channels, cfg.cnp)
     enc.load_state_dict(torch.load(path, map_location="cpu"))
     if cfg.encoder.weights is not None and is_main:
         print(f"[encoder] loaded {path} (stage 1 skipped)")
         check_scalers(os.path.dirname(os.path.abspath(path)), run_dir)
     return enc.to(device).eval()
+
+
+def unpack(batch, device):
+    """(field, g, st, kwargs): kwargs is the z_cnp context set (multi-ESM)."""
+    batch = [x.to(device) for x in batch]
+    ckw = {}
+    if len(batch) == 6:
+        ckw = dict(cnp_field=batch[3], cnp_g=batch[4], cnp_st=batch[5])
+    return batch[0], batch[1], batch[2], ckw
 
 
 def main():
@@ -137,32 +152,60 @@ def main():
         tas_sc.save(os.path.join(run_dir, "y_scaler.out"))
         pr_sc.save(os.path.join(run_dir, "pr_scaler.out"))
         u_sc.save(os.path.join(run_dir, "u_scaler.out"))
-        print(f"[data] {cfg.data.data_path()} | {R} regions | " + ", ".join(
-            f"{s} {len(train_m[s])}+{len(val_m.get(s, []))}" for s in members)
-            + " (train + held-out members)")
+        for esm in cfg.data.esm_list():
+            print(f"[data] {cfg.data.data_path(esm)} | {R} regions | " + ", ".join(
+                f"{s.split('/')[-1]} {len(train_m[s])}+{len(val_m.get(s, []))}" for s in members
+                if members[s][0]["esm"] == esm) + " (train + held-out members)")
+
+    # ---- z_cnp context sets (multi-ESM) -------------------------------------
+    multi = cfg.cnp.z_dim > 0
+    sampler = CNPContextSampler(tr_items, cfg.cnp.context_len, seed=tc.seed + rank) if multi else None
+    if is_main:
+        n_esm = len(cfg.data.esm_list())
+        if n_esm > 1 and not multi:
+            print(f"[warn] {n_esm} ESMs without z_cnp (cnp.z_dim 0): one model for all, "
+                  "nothing tells the ESMs apart")
+        if multi:
+            print(f"[cnp] z_cnp {cfg.cnp.z_dim} per seed x {cfg.encoder.seeds} seeds | context "
+                  f"set {cfg.cnp.context_len} months of another trajectory of the same ESM | "
+                  f"KL weight {cfg.cnp.kl_weight} (stage 1)")
 
     # ---- stage 1: GSAT encoder ---------------------------------------------
-    encoder = stage1(cfg, tr_items, va_items, 2 * R, run_dir, device, is_main, distributed)
+    encoder = stage1(cfg, tr_items, va_items, 2 * R, run_dir, device, is_main, distributed,
+                     sampler)
+    if multi and is_main and len(cfg.data.esm_list()) > 1:
+        sep, _ = z_separation(encoder, tr_items, sampler, device=device)
+        print("[cnp] z_cnp between/within-ESM std per seed (>1: ESMs separated): "
+              + ", ".join(f"{v:.2f}" for v in sep.values()))
 
     # ---- stage 2: DiT ------------------------------------------------------
-    train_ds = WindowDataset(tr_items, dc.context_len, tc.horizon, tc.stride)
-    val_ds = WindowDataset(va_items, dc.context_len, tc.horizon, tc.stride * 5) if va_items else None
+    train_ds = WindowDataset(tr_items, dc.context_len, tc.horizon, tc.stride, cnp_sampler=sampler)
+    val_ds = (WindowDataset(va_items, dc.context_len, tc.horizon, tc.stride * 5,
+                            cnp_sampler=sampler, fixed_context=True) if va_items else None)
     if len(train_ds) == 0:
         raise SystemExit(f"no training windows: every trajectory is shorter than "
                          f"{dc.context_len + tc.horizon} months")
     g = torch.Generator().manual_seed(tc.seed + rank)
     if tc.scenario_balance:
-        sampler = WeightedRandomSampler(torch.as_tensor(train_ds.weights), len(train_ds),
-                                        replacement=True, generator=g)
-        train_dl = DataLoader(train_ds, batch_size=tc.batch_size, sampler=sampler, drop_last=True)
+        n_draw = min(len(train_ds), tc.samples_per_epoch or len(train_ds))
+        wsampler = WeightedRandomSampler(torch.as_tensor(train_ds.weights), n_draw,
+                                         replacement=True, generator=g)
+        train_dl = DataLoader(train_ds, batch_size=tc.batch_size, sampler=wsampler, drop_last=True)
     else:
+        if tc.samples_per_epoch:
+            raise ValueError("train.samples_per_epoch needs train.scenario_balance")
         train_dl = DataLoader(train_ds, batch_size=tc.batch_size, shuffle=True,
                               drop_last=True, generator=g)
-    val_dl = DataLoader(val_ds, batch_size=tc.batch_size) if val_ds and len(val_ds) else None
+    # validation batches never mix ESMs, so the loss can be reported per ESM
+    val_batches = val_ds.esm_batches(tc.batch_size) if val_ds and len(val_ds) else []
+    val_dl = (DataLoader(val_ds, batch_sampler=[b for _, b in val_batches])
+              if val_batches else None)
+    val_esm = [e for e, _ in val_batches]
+    multi_val = len(set(val_esm)) > 1
 
     raw = build_model(cfg, R, encoder).to(device)
     raw.set_u_scaler(u_sc)
-    stats = raw.set_residual_scale(tr_items)
+    stats = raw.set_residual_scale(tr_items, sampler=sampler)
     if is_main and stats is not None:
         mean, sd = (x.cpu().numpy() for x in stats)
         print(f"[model] residual scaled per channel and calendar month: std (normalised "
@@ -181,7 +224,7 @@ def main():
     if is_main:
         n_par = sum(p.numel() for p in raw.parameters())
         n_tr = sum(p.numel() for p in raw.parameters() if p.requires_grad)
-        print(f"[data] train windows {len(train_ds)} | val windows "
+        print(f"[data] train windows {len(train_ds)} ({len(train_dl)} steps per epoch) | val windows "
               f"{len(val_ds) if val_ds else 0} | window {dc.context_len + tc.horizon} months, "
               f"stride {tc.stride} | sampling "
               f"{'scenario-balanced' if tc.scenario_balance else 'uniform over windows'}")
@@ -225,10 +268,10 @@ def main():
     for epoch in range(1, tc.epochs + 1):
         model.train()
         losses = []
-        for field, gg, st in train_dl:
-            field, gg, st = field.to(device), gg.to(device), st.to(device)
+        for batch in train_dl:
+            field, gg, st, ckw = unpack(batch, device)
             blocks = rng.choice(n_blocks, size=bps, replace=False).tolist()
-            loss, parts = model(field, gg, st, block_idx=blocks, return_parts=True)
+            loss, parts = model(field, gg, st, block_idx=blocks, return_parts=True, **ckw)
             opt.zero_grad(set_to_none=True)
             if not torch.isfinite(loss):
                 n_skip += 1
@@ -261,24 +304,34 @@ def main():
             shadow.eval()
             vals, per = [], {f"flow_blk{b}": [] for b in val_blocks}
             per["no_ctx"] = []
+            by_esm = {}
             with torch.no_grad():
-                for field, gg, st in val_dl:
-                    field, gg, st = field.to(device), gg.to(device), st.to(device)
+                for bi, batch in enumerate(val_dl):
+                    field, gg, st, ckw = unpack(batch, device)
                     t = torch.linspace(0.0, 1.0, field.shape[0], device=device)
                     v, pp = shadow.loss(field, gg, st, block_idx=val_blocks, t=t,
-                                        return_parts=True)
+                                        return_parts=True, **ckw)
                     vals.append(v.item())
+                    if multi_val:
+                        by_esm.setdefault(val_esm[bi], []).append((v.item(), field.shape[0]))
                     for b in val_blocks:
                         per[f"flow_blk{b}"].append(float(pp[f"flow_blk{b}"]))
                     if dc.p_no_context > 0:
                         # first block generated from the baseline alone (not used for selection)
                         per["no_ctx"].append(float(shadow.loss(field, gg, st, block_idx=[0], t=t,
-                                                               n_ctx=0)))
+                                                               n_ctx=0, **ckw)))
             va = float(np.mean(vals))
         if is_main:
             blk = "".join(f" | {k} {np.mean(v):.4f}" for k, v in per.items() if v)
             print(f"epoch {epoch:03d} | train {np.mean(losses):.4f} | val {va:.4f}{blk}"
                   f"{f' | skipped {n_skip}' if n_skip else ''}", flush=True)
+            if by_esm:
+                # window-weighted mean per ESM (the overall val above weights
+                # ESMs by their number of held-out windows)
+                print(f"          val per ESM | " + " | ".join(
+                    f"{e} {sum(l * n for l, n in v) / sum(n for _, n in v):.4f} "
+                    f"({sum(n for _, n in v)} windows)" for e, v in sorted(by_esm.items())),
+                    flush=True)
         if val_dl is None or va < best - 1e-5:
             best = va if val_dl is not None else best
             best_state = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}

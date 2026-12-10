@@ -2,6 +2,7 @@
 # out keep their defaults. Overrides on the command line: --set section.key=value
 data:
   esm: ACCESS-ESM1-5
+  esms: []
   cluster: IIASA
   path: null
   scenarios:
@@ -66,6 +67,13 @@ dit:
   n_flow_steps: 50
   ctx_offset_std: 0.2
   residual_norm: true
+cnp:
+  z_dim: 0
+  context_len: 600
+  r_dim: 128
+  hidden: 256
+  sigma_min: 0.1
+  kl_weight: 0.001
 train:
   horizon: 1200
   blocks_per_step: 2
@@ -81,6 +89,7 @@ train:
   ckpt_every: 10
   log_every: 100
   seed: 0
+  samples_per_epoch: null
   out_root: outputs_scales_dit
   tag: ''
   weights: null

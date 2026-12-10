@@ -201,7 +201,11 @@ def main():
         # no field encoder: the "(full)" read would repeat the same forecast
         has_pr_head, enc_desc = True, "no field encoder; 'SSM emit' = GSAT-encoder baseline"
         args.no_full_history = True
-        enc_yr = ctx_yr                     # history passed = the DiT context; u_pre the rest
+        # history passed: the DiT context, or the z_cnp context set if longer
+        # (multi-ESM); u_pre the rest
+        enc_yr = getattr(model, "history_len", n_ctx) // MONTHS
+        if getattr(model, "multi_esm", False):
+            enc_desc += f"; z_cnp from the last {enc_yr} yr of history"
     else:
         ssm = model.ssm_encoder.ssm
         has_pr_head = bool(getattr(ssm, "pr_emission", False))
