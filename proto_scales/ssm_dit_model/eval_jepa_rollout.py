@@ -278,6 +278,14 @@ def load_trajectories(model_path, scenarios, monthly=True):
         tas_files = prep.filter_climate_files(files=files, scenarios=[scen], indicators=["tas"])
         for f in tas_files:
             base = prep.get_baseline_filename(filename=f, files=files)
+            if base is None:
+                print(f"[warn] {scen}:{os.path.basename(f)}: no baseline file; skipped")
+                continue
+            need = [x.replace("tas", "pr") for x in (base, f)]
+            if any(x not in files for x in need):
+                print(f"[warn] {scen}:{os.path.basename(f)}: no pr file "
+                      f"{[x for x in need if x not in files]}; skipped")
+                continue
             dfs = {}
             for ind in ("tas", "pr"):
                 b, e = base.replace("tas", ind), f.replace("tas", ind)
