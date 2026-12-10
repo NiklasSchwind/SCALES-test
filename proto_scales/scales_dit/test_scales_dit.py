@@ -236,7 +236,7 @@ def test_sample_without_context():
 
 
 def test_residual_scale_and_roundtrip():
-    cfg = small_cfg()
+    cfg = small_cfg(residual=True)
     model = build_model(cfg, R).eval()
     it = items(3, Y=20)                                  # noise std 0.3 around a GSAT ramp
     mean, sd = model.set_residual_scale(it)
@@ -486,3 +486,133 @@ def test_esm_batches_never_mix_esms():
     one = WindowDataset(items(), 24, 48, stride=7)
     assert [b for _, b in one.esm_batches(4)] == [list(range(i, min(i + 4, len(one))))
                                                    for i in range(0, len(one), 4)]
+
+
+# ─────────────── end-to-end climate representation, QK-norm ──────────────────
+def _batch(n=4):
+    ds = WindowDataset(items(), 24, 48, stride=7)
+    return (torch.stack(x) for x in zip(*[ds[i] for i in range(n)]))
+
+
+def test_qk_norm_attention():
+    from proto_scales.ssm_dit_model.dit import Attention, DiT1D
+    a = Attention(16, 2, qk_norm=True)
+    assert "q_norm.weight" in a.state_dict() and "k_norm.weight" in a.state_dict()
+    assert "q_norm.weight" not in Attention(16, 2).state_dict()
+    # causal: the past does not see the future
+    c = Attention(16, 2, qk_norm=True, causal=True).eval()
+    x = torch.randn(2, 10, 16)
+    x2 = x.clone()
+    x2[:, 6:] += 3.0
+    assert torch.allclose(c(x)[:, :6], c(x2)[:, :6], atol=1e-6)
+    # the default DiT1D is unchanged (old state dicts load)
+    d = DiT1D(4, 3, 8, hidden=16, depth=1, heads=2)
+    assert not any("q_norm" in k for k in d.state_dict())
+
+
+def test_default_model_has_climate_and_qk_norm():
+    cfg = small_cfg()
+    model = build_model(cfg, R)
+    assert model.climate is not None and model.dit.clim_dim == cfg.climate.hidden
+    keys = model.state_dict().keys()
+    assert any(k.startswith("dit.blocks.0.attn.q_norm") for k in keys)
+    assert any(k.startswith("encoder.nets.0.enc.blocks.0.attn.q_norm") for k in keys)
+    assert any(k.startswith("climate.") for k in keys)
+
+
+def test_old_architecture_state_dict_unchanged():
+    """climate off and no QK-norm: the same parameters as before (old runs load)."""
+    from proto_scales.ssm_dit_model.dit import DiT1D
+    cfg = small_cfg(qk_norm=False)
+    cfg.encoder.qk_norm, cfg.climate.enabled = False, False
+    model = build_model(cfg, R)
+    assert model.climate is None
+    dc = cfg.dit
+    old = DiT1D(2 * R, dc.cond_dim, model.window, hidden=dc.hidden, depth=dc.depth,
+                heads=dc.heads, mlp_ratio=dc.mlp_ratio)
+    assert set(model.dit.state_dict()) == set(old.state_dict())
+    assert any(".enc.layers.0.self_attn" in k for k in model.encoder.state_dict())
+
+
+def test_climate_encoder_is_causal():
+    from proto_scales.scales_dit.gsat_encoder import ClimateEncoder
+    enc = ClimateEncoder(hidden=16, heads=2).eval()
+    g = torch.tensor(np.stack([gsat(60), gsat(60, 1)]), dtype=torch.float32)
+    g2 = g.clone()
+    g2[:, 40:] += 1.0
+    with torch.no_grad():
+        a, b = enc(g), enc(g2)
+    assert a.shape == (2, 60, 16)
+    assert torch.allclose(a[:, :40], b[:, :40], atol=1e-5)
+    assert not torch.allclose(a[:, 40:], b[:, 40:])
+
+
+def test_climate_encoder_trained_end_to_end():
+    """Frozen baseline encoder; the climate encoder gets its gradient from
+    the flow loss alone."""
+    cfg = small_cfg()
+    model = build_model(cfg, R).train()
+    model.set_climate_stats([t["g"] for t in items()])
+    for prm in list(model.dit.final.parameters()) + [p for blk in model.dit.blocks
+                                                     for p in blk.adaLN.parameters()]:
+        torch.nn.init.normal_(prm, std=0.05)          # adaLN-Zero: no gradient to c at init
+    field, g, st = _batch()
+    model(field, g, st, block_idx=[0, 1]).backward()
+    assert all(p.grad is None for p in model.encoder.parameters())
+    assert model.climate.inp.weight.grad.abs().sum() > 0
+    assert model.dit.clim_embed[0].weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("pool", ["mean", "last"])
+def test_climate_vec_pooling(pool):
+    cfg = small_cfg()
+    cfg.climate.pool = pool
+    model = build_model(cfg, R)
+    hc = torch.arange(10.0).view(1, 10, 1).expand(2, -1, 3)     # state = year index
+    st = torch.tensor([0, 18])
+    v = model.climate_vec(hc, st, 30)[..., 0]
+    if pool == "mean":       # months 0..29: 12 x 0, 12 x 1, 6 x 2; 18..47: 6 x 1, 12 x 2, 12 x 3
+        assert torch.allclose(v, torch.tensor([(12 + 12) / 30.0, (6 + 24 + 36) / 30.0]))
+    else:                    # year of the last month: 29 // 12 = 2, 47 // 12 = 3
+        assert torch.equal(v, torch.tensor([2.0, 3.0]))
+
+
+def test_climate_vector_changes_the_sample():
+    """With the same baseline (frozen encoder) a different climate encoder
+    output changes the generated field: the DiT reads it."""
+    cfg = small_cfg()
+    model = build_model(cfg, R).eval()
+    for blk in model.dit.blocks:
+        torch.nn.init.normal_(blk.adaLN[-1].weight, std=0.05)
+    torch.nn.init.normal_(model.dit.final.linear.weight, std=0.05)
+    it = items(2, Y=20)
+    g = torch.tensor(np.stack([t["g"] for t in it]), dtype=torch.float32)
+    ctx = torch.from_numpy(np.stack([t["field"][:24] for t in it]))
+    a = model.sample(ctx, g, 0, 24, generator=torch.Generator().manual_seed(0))
+    torch.nn.init.normal_(model.climate.inp.weight, std=1.0)
+    b = model.sample(ctx, g, 0, 24, generator=torch.Generator().manual_seed(0))
+    assert not torch.allclose(a, b)
+
+
+def test_legacy_config_without_climate_and_qk_norm(tmp_path):
+    import yaml
+    from proto_scales.scales_dit.config import load_run_config
+    d = Config().to_dict()
+    del d["climate"], d["encoder"]["qk_norm"], d["dit"]["qk_norm"]
+    d["dit"]["timescales_years"] = list(d["dit"]["timescales_years"])
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(d))
+    cfg = load_run_config(tmp_path, verbose=False)
+    assert not cfg.climate.enabled and not cfg.encoder.qk_norm and not cfg.dit.qk_norm
+    assert build_model(cfg, R).climate is None
+
+
+def test_full_field_default_uses_baseline_as_condition_only():
+    cfg = small_cfg()
+    assert not cfg.dit.residual and "baseline" in cfg.dit.cond
+    model = build_model(cfg, R)
+    f = torch.randn(2, 30, 2 * R)
+    st = torch.zeros(2, dtype=torch.long)
+    assert torch.equal(model.to_dit(f, f + 1.0, st), f)          # no subtraction
+    assert model.set_residual_scale(items()) is None
+    field, g, st = _batch()
+    assert torch.isfinite(model.train()(field, g, st, block_idx=[0, 1]))

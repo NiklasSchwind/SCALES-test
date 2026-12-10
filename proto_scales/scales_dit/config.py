@@ -13,13 +13,24 @@ encoder  the causal GSAT Transformer of the comparative study
          no positional encoding, AdamW lr 3e-3 / weight decay 1e-4, cosine
          decay over 1500 steps, batch 32, 3 seeds, early stopping on one
          held-out member per scenario, scenarios weighted equally.
-dit      the DiT settings of the current SSM+DiT runs (2026-12-09): residual
-         around the baseline, no GSAT in the DiT conditioning, hidden 192,
-         depth 4, heads 6, cond_dim 256, dropout 0.1, context and block 120
-         months, 2 blocks per step over a 1200-month horizon,
-         ctx_offset_std 0.2, field memory rank 32, baseline rank 32. Plus,
-         from the ScalesMesh DiT: random context lengths (1-10 yr) and 20%
-         of training blocks without context; and a monthly baseline.
+         QK normalisation in its attention (`qk_norm`, 2026-12-10).
+dit      full field (`residual: false`, 2026-12-10): the baseline is only
+         per-month conditioning (`cond: [baseline]`), not an additive
+         anchor; no GSAT summaries in the per-month
+         conditioning, context and block 120 months, 2 blocks per step over
+         a 1200-month horizon, ctx_offset_std 0.2, field memory rank 32,
+         baseline rank 32; random context lengths (1-10 yr) and 20% of
+         training blocks without context (from the ScalesMesh DiT); a monthly
+         baseline. Since 2026-12-10 small (few climate trajectories): hidden
+         128, depth 4, heads 4, mlp_ratio 2, cond_dim 128 (was 192 / 4 / 6 /
+         4.0 / 256), dropout 0.1, QK normalisation.
+climate  end-to-end GSAT representation (2026-12-10): a small causal
+         Transformer (hidden 32, 2 layers, 2 heads, QK-norm) over the GSAT
+         summary features, trained by the DiT's flow loss; its states pooled
+         over each DiT window condition every DiT block through adaLN
+         (added to the diffusion-time embedding). The baseline is kept: it
+         still sets the level, the climate vector removes the forced-mean
+         bottleneck between GSAT and the DiT.
 train    400 epochs, batch 8, lr 1e-4, weight decay 1e-4, 500 warm-up steps,
          EMA 0.999, stride 7.
 cnp      off (z_dim 0): a single ESM. For several ESMs (data.esms), z_cnp
@@ -97,11 +108,12 @@ class EncoderConfig:
     freeze: bool = True                       # keep the encoder fixed while the DiT trains
     finetune_weight: float = 1.0              # weight of its annual MSE if not frozen
     weights: Optional[str] = None             # reuse a pre-trained encoder.pt
+    qk_norm: bool = True                      # own causal stack with QK-norm (gsat_encoder.py)
 
 
 @dataclass
 class DiTConfig:
-    residual: bool = True                     # generate field - baseline
+    residual: bool = False                    # True: generate field - baseline
     cond: List[str] = field(default_factory=lambda: ["baseline"])  # + "hidden"
     baseline_rank: int = 32
     hidden_rank: int = 32                     # projection of the encoder state ("hidden")
@@ -109,12 +121,13 @@ class DiTConfig:
     timescales_years: Tuple[float, ...] = (1.0, 5.0, 20.0)
     learnable_timescales: bool = True
     month_embed_dim: int = 32
-    cond_dim: int = 256
-    hidden: int = 192
+    cond_dim: int = 128
+    hidden: int = 128
     depth: int = 4
-    heads: int = 6
-    mlp_ratio: float = 4.0
+    heads: int = 4
+    mlp_ratio: float = 2.0
     dropout: float = 0.1
+    qk_norm: bool = True                      # LayerNorm on q and k per head
     context_len: int = 120                    # months (the most the DiT reads)
     # training: each block's clean context is a random length from
     # context_lengths (months; empty = every whole year up to context_len),
@@ -133,6 +146,27 @@ class DiTConfig:
     # (internal variability) would otherwise be a small fraction of the DiT's
     # unit scale, smallest where the seasonal cycle is largest.
     residual_norm: bool = True
+
+
+@dataclass
+class ClimateConfig:
+    """
+    End-to-end GSAT representation (`gsat_encoder.ClimateEncoder`), trained
+    with the DiT in stage 2. Per DiT window its per-year states are averaged
+    over the window's months (`pool: mean`) or taken at the window's last
+    year (`pool: last`, the causal summary of the path up to the window's
+    end), projected by an MLP to the DiT width and added to the
+    diffusion-time embedding: global adaLN conditioning of every block.
+    """
+    enabled: bool = True
+    hidden: int = 32
+    layers: int = 2
+    heads: int = 2
+    ff_mult: int = 2
+    dropout: float = 0.0
+    clock: List[str] = field(default_factory=list)   # subset of ["t", "cum", "mean"]
+    qk_norm: bool = True
+    pool: str = "mean"                        # "mean" | "last"
 
 
 @dataclass
@@ -183,6 +217,7 @@ class Config:
     data: DataConfig = field(default_factory=DataConfig)
     encoder: EncoderConfig = field(default_factory=EncoderConfig)
     dit: DiTConfig = field(default_factory=DiTConfig)
+    climate: ClimateConfig = field(default_factory=ClimateConfig)
     cnp: CNPConfig = field(default_factory=CNPConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
 
@@ -261,6 +296,9 @@ LEGACY_VALUES = {
     ("encoder", "monthly"): False,            # annual baseline
     ("dit", "residual_norm"): False,          # residual not rescaled
     ("dit", "p_no_context"): 0.0,             # always the full context in training
+    ("encoder", "qk_norm"): False,            # nn.TransformerEncoder, no QK-norm
+    ("dit", "qk_norm"): False,
+    ("climate", "enabled"): False,            # no end-to-end GSAT representation
 }
 
 

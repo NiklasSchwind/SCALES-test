@@ -48,7 +48,24 @@ context set comes from another trajectory of the same ESM (the dataset's
 `sample`/`sample_blocks` (its last `cnp.context_len` months), which therefore
 should be longer than the DiT context: `history_len`.
 
-Why no GSAT summaries in the conditioning by default (`cond: [baseline]`): with
+End-to-end climate representation (`climate.enabled`, default): a second,
+small causal GSAT Transformer (`ClimateEncoder`, QK-norm) is trained with the
+DiT by the flow loss alone. Per DiT window, its per-year states are pooled
+(mean over the window's months, or the state of its last year) to one vector
+per sample, mapped by an MLP to the DiT width and added to the diffusion-time
+embedding, so it modulates every block through adaLN (global conditioning, as
+the ScalesMesh DiT conditions on its climate embedding). The baseline stays:
+it sets the level of each month, and the DiT still generates the residual
+around it. Without the climate vector, everything the DiT knows about the
+forcing passes through the baseline, a forced MEAN of 2R channels fitted in
+stage 1 (a rank-`baseline_rank` projection of it): whatever else of the GSAT
+history matters for the field (the state dependence of variability, of the
+seasonal cycle and of the covariance; where the baseline is biased) cannot
+reach the DiT. One vector per window, not per month, so it cannot give the
+DiT the instantaneous GSAT of every month, the shortcut that did not transfer
+to SSP126 in the SSM+DiT (below).
+
+Why no GSAT summaries in the per-month conditioning by default (`cond: [baseline]`): with
 GSAT in the conditioning the SSM+DiT took a shortcut from the instantaneous
 GSAT that did not transfer to held-out scenarios (SOO in SSP126). The encoder
 state can be added with `cond: [baseline, hidden]`.
@@ -61,7 +78,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from proto_scales.scales_dit.gsat_encoder import GSATEncoder
+from proto_scales.scales_dit.gsat_encoder import ClimateEncoder, GSATEncoder
 from proto_scales.ssm_dit_model.dit import DiT1D
 from proto_scales.ssm_dit_model.memory_kernel import MultiTimescaleMemory
 
@@ -93,26 +110,42 @@ def baseline_months(base, st, T):
     return torch.gather(flat, 1, (yi * P + pi).unsqueeze(-1).expand(-1, -1, C))
 
 
-class ESMDiT(DiT1D):
-    """`DiT1D` whose adaLN vector is t_embed(t) + esm_embed(z), z [B, esm_dim]."""
+class GlobalDiT(DiT1D):
+    """`DiT1D` whose adaLN vector is t_embed(t) [+ esm_embed(z_cnp)]
+    [+ clim_embed(climate vector)], one vector per sample that modulates
+    every block. esm_dim 0 / clim_dim 0: no such input (then the state dict
+    is that of a `DiT1D`). esm_embed's last layer starts at zero (z_cnp
+    enters gradually); clim_embed's does not, so the climate encoder gets a
+    gradient as soon as the blocks' adaLN layers leave zero."""
 
-    def __init__(self, in_channels, cond_dim, max_len, esm_dim, **kw):
+    def __init__(self, in_channels, cond_dim, max_len, esm_dim=0, clim_dim=0, **kw):
         super().__init__(in_channels, cond_dim, max_len, **kw)
         hidden = self.x_embed.out_features
-        self.esm_embed = nn.Sequential(nn.Linear(esm_dim, hidden), nn.SiLU(),
-                                       nn.Linear(hidden, hidden))
-        nn.init.zeros_(self.esm_embed[-1].weight)
-        nn.init.zeros_(self.esm_embed[-1].bias)
+        self.esm_dim, self.clim_dim = int(esm_dim), int(clim_dim)
+        if self.esm_dim:
+            self.esm_embed = nn.Sequential(nn.Linear(esm_dim, hidden), nn.SiLU(),
+                                           nn.Linear(hidden, hidden))
+            nn.init.zeros_(self.esm_embed[-1].weight)
+            nn.init.zeros_(self.esm_embed[-1].bias)
+        if self.clim_dim:
+            self.clim_embed = nn.Sequential(nn.Linear(clim_dim, hidden), nn.SiLU(),
+                                            nn.Linear(hidden, hidden))
 
-    def forward(self, x, t_diff, cond, mask, esm=None):
-        if esm is None:
-            raise ValueError("a multi-ESM DiT needs z_cnp")
+    def forward(self, x, t_diff, cond, mask, esm=None, clim=None):
         B, T, _ = x.shape
         if T > self.max_len:
             raise ValueError(f"sequence length {T} exceeds max_len {self.max_len}")
         h = self.x_embed(torch.cat([x, mask], dim=-1))
         h = h + self.pos_embed[:, :T] + self.cond_embed(cond)
-        c = self.t_embed(t_diff) + self.esm_embed(esm)
+        c = self.t_embed(t_diff)
+        if self.esm_dim:
+            if esm is None:
+                raise ValueError("a multi-ESM DiT needs z_cnp")
+            c = c + self.esm_embed(esm)
+        if self.clim_dim:
+            if clim is None:
+                raise ValueError("this DiT needs the climate vector")
+            c = c + self.clim_embed(clim)
         for blk in self.blocks:
             h = blk(h, c)
         return self.final(h, c)
@@ -216,14 +249,18 @@ class ScalesDiT(nn.Module):
                 p.requires_grad = False
         self.cond = Conditioning(dc, y_dim, encoder.h_dim)
         kw = dict(hidden=dc.hidden, depth=dc.depth, heads=dc.heads, mlp_ratio=dc.mlp_ratio,
-                  dropout=dc.dropout)
+                  dropout=dc.dropout, qk_norm=dc.qk_norm)
         self.multi_esm = encoder.z_dim > 0
-        if self.multi_esm:
-            self.cnp_len = cfg.cnp.context_len
-            self.dit = ESMDiT(self.C, dc.cond_dim, self.window, encoder.esm_dim, **kw)
-        else:
-            self.cnp_len = 0
-            self.dit = DiT1D(self.C, dc.cond_dim, self.window, **kw)
+        self.cnp_len = cfg.cnp.context_len if self.multi_esm else 0
+        cc = cfg.climate
+        self.climate = ClimateEncoder.from_config(cc) if cc.enabled else None
+        if cc.pool not in ("mean", "last"):
+            raise ValueError(f"climate.pool must be 'mean' or 'last', got {cc.pool!r}")
+        self.clim_pool = cc.pool
+        self.dit = GlobalDiT(self.C, dc.cond_dim, self.window,
+                             esm_dim=encoder.esm_dim if self.multi_esm else 0,
+                             clim_dim=self.climate.out_dim if self.climate is not None else 0,
+                             **kw)
 
     @property
     def history_len(self):
@@ -242,10 +279,28 @@ class ScalesDiT(nn.Module):
         with grad:
             return self.encoder.posterior(*ctx)[0]
 
-    def _dit(self, x, t, cond, mask, z):
-        if self.multi_esm:
-            return self.dit(x, t, cond, mask, z.flatten(1))
-        return self.dit(x, t, cond, mask)
+    def _dit(self, x, t, cond, mask, z, clim=None):
+        return self.dit(x, t, cond, mask, None if z is None else z.flatten(1), clim)
+
+    def set_climate_stats(self, g_list):
+        """Feature standardisation of the climate encoder from the training
+        GSAT paths (list of [Y] arrays); no-op without it."""
+        if self.climate is not None:
+            self.climate.set_feature_stats(g_list)
+
+    def climate_states(self, g):
+        """Per-year states of the climate encoder [B, Y, d], or None."""
+        return None if self.climate is None else self.climate(g)
+
+    def climate_vec(self, hc, st, n):
+        """Climate vector [B, d] of the window of n months starting at
+        trajectory month st [B] (None without the climate encoder)."""
+        if hc is None:
+            return None
+        if self.clim_pool == "mean":
+            return monthly(hc, st, n).mean(1)
+        yi = ((st.to(hc.device) + n - 1) // MONTHS).clamp(max=hc.shape[1] - 1)
+        return hc[torch.arange(hc.shape[0], device=hc.device), yi]
 
     def train(self, mode=True):
         super().train(mode)
@@ -347,7 +402,7 @@ class ScalesDiT(nn.Module):
     def forward(self, *args, **kwargs):
         return self.loss(*args, **kwargs)
 
-    def flow_loss(self, x_win, base_win, h_win, start_month, n_ctx, t=None, z=None):
+    def flow_loss(self, x_win, base_win, h_win, start_month, n_ctx, t=None, z=None, clim=None):
         """Flow matching on one window: the first n_ctx months are clean
         context, the rest is generated and scored."""
         B, n_total, _ = x_win.shape
@@ -365,7 +420,7 @@ class ScalesDiT(nn.Module):
         x1 = torch.randn_like(x_win)
         tb = t.view(B, 1, 1)
         x_in = mask * x_win + (1.0 - mask) * ((1.0 - tb) * x_win + tb * x1)
-        pred = self._dit(x_in, t * TIME_EMBED_SCALE, cond, mask, z)
+        pred = self._dit(x_in, t * TIME_EMBED_SCALE, cond, mask, z, clim)
         gen = 1.0 - mask
         return (((pred - (x1 - x_win)) ** 2) * gen).sum() / (gen.sum() * self.C)
 
@@ -378,6 +433,7 @@ class ScalesDiT(nn.Module):
         n_fut = W - self.context_len
         z = self.esm_latent(None if cnp_field is None else (cnp_field, cnp_g, cnp_st))
         base, h = self.encode(g, st, W, z)
+        hc = self.climate_states(g)
         x = self.to_dit(field, base, st)
         terms, parts = [], {}
         for b in block_idx:
@@ -386,7 +442,8 @@ class ScalesDiT(nn.Module):
             L = n_ctx if n_ctx is not None else (
                 self.draw_context() if self.training else self.context_len)
             d = self.flow_loss(x[:, win], base[:, win], None if h is None else h[:, win],
-                               (st + w0) % MONTHS, L, t, z)
+                               (st + w0) % MONTHS, L, t, z,
+                               self.climate_vec(hc, st + w0, bs + nb - w0))
             terms.append(d)
             parts[f"flow_blk{int(b)}"] = d.detach()
         total = torch.stack(terms).mean()
@@ -400,7 +457,7 @@ class ScalesDiT(nn.Module):
 
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def _sample_window(self, cond, x_ctx, n_gen, n_steps, generator, z=None):
+    def _sample_window(self, cond, x_ctx, n_gen, n_steps, generator, z=None, clim=None):
         B, n_ctx, _ = x_ctx.shape
         n_total = n_ctx + n_gen
         mask = self._mask(B, n_total, n_ctx, x_ctx.device)
@@ -409,7 +466,7 @@ class ScalesDiT(nn.Module):
         x = mask * obs + (1.0 - mask) * x
         ts = torch.linspace(1.0, 0.0, n_steps + 1, device=x_ctx.device)
         for i in range(n_steps):
-            v = self._dit(x, ts[i].repeat(B) * TIME_EMBED_SCALE, cond, mask, z)
+            v = self._dit(x, ts[i].repeat(B) * TIME_EMBED_SCALE, cond, mask, z, clim)
             x = x - (ts[i] - ts[i + 1]) * v
             x = mask * obs + (1.0 - mask) * x
         return x[:, n_ctx:]
@@ -447,6 +504,7 @@ class ScalesDiT(nn.Module):
             z = self.esm_latent((field_ctx[:, -n_z:].to(dev), g,
                                  torch.as_tensor(ctx_start, device=dev).long().expand(B) + (L - n_z)))
         base, h = self.encode(g, s0, n_c0 + n_fut, z)
+        hc = self.climate_states(g)
         hist = base.new_zeros(B, 0, self.C)
         if n_c0:
             hist = self.to_dit(field_ctx[:, -n_c0:].to(dev), base[:, :n_c0], s0)
@@ -464,8 +522,9 @@ class ScalesDiT(nn.Module):
             ctx = (hist if true is None else true)[:, w0:have]
             cond = self.cond(base[:, win], None if h is None else h[:, win],
                              ctx, n_c + n_gen, (s0 + w0) % MONTHS)
+            clim = self.climate_vec(hc, s0 + w0, n_c + n_gen)
             hist = torch.cat([hist, self._sample_window(cond, ctx, n_gen, n_steps,
-                                                        generator, z)], dim=1)
+                                                        generator, z, clim)], dim=1)
         fut = self.from_dit(hist[:, n_c0:], base[:, n_c0:], s0 + n_c0)
         return (fut, base[:, n_c0:]) if return_baseline else fut
 

@@ -370,6 +370,16 @@ def process_scenarios(experiment_scenario_path, simulation_name, baseline_scenar
     # shift years in baseline simulation so that last year is one year earlier then the first year of the scenario simulation
     last_year_baseline = df_baseline['time'].iloc[-1].year
     year_shift = (first_year_experiment - 1)  - int(last_year_baseline)
+    # drop baseline years that the 500-year cut below would remove anyway (it
+    # keeps years >= last experiment year - 500): a long baseline (e.g. a
+    # 1000+ year piControl) would otherwise be shifted before year 1, which
+    # datetime cannot represent ("year -150 is out of range"). Keeping one
+    # extra year leaves the concatenation longer than 500 years, so the cut
+    # below runs exactly as before and the result is unchanged.
+    keep_from = df_experiment['time'].iloc[-1].year - 501
+    df_baseline = df_baseline[
+        [dt.year + year_shift >= keep_from for dt in df_baseline['time']]
+            ].reset_index(drop=True)
     df_baseline.time = df_baseline.time.map(lambda dt: dt.replace(year=dt.year + year_shift))
 
     # concatenate baseline and scenario simulation

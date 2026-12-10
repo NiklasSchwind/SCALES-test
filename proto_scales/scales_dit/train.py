@@ -205,6 +205,7 @@ def main():
 
     raw = build_model(cfg, R, encoder).to(device)
     raw.set_u_scaler(u_sc)
+    raw.set_climate_stats([t["g"] for t in tr_items])
     stats = raw.set_residual_scale(tr_items, sampler=sampler)
     if is_main and stats is not None:
         mean, sd = (x.cpu().numpy() for x in stats)
@@ -240,7 +241,14 @@ def main():
         print(f"[model] baseline {'per calendar month' if cfg.encoder.monthly else 'annual'} | "
               f"training context {cl[0] // 12}-{cl[-1] // 12} yr ({len(cl)} lengths), none "
               f"with p {dc.p_no_context}; validation and sampling {dc.context_len // 12} yr")
-        print(f"[model] params {n_par:,} | trainable {n_tr:,}")
+        cc = cfg.climate
+        print(f"[model] climate encoder (end to end, global adaLN): " + (
+            f"hidden {cc.hidden}, {cc.layers} layers, {cc.heads} heads, pool {cc.pool}, "
+            f"{sum(p.numel() for p in raw.climate.parameters()):,} params"
+            if raw.climate is not None else "off")
+            + f" | QK-norm: encoder {cfg.encoder.qk_norm}, DiT {dc.qk_norm}")
+        print(f"[model] params {n_par:,} | trainable {n_tr:,} | DiT "
+              f"{sum(p.numel() for p in raw.dit.parameters()):,}")
 
     # find_unused_parameters: some parameters get no gradient in some steps
     # (the field memory when a step draws no context, p_no_context; the

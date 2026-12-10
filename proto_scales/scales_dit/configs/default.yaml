@@ -41,8 +41,9 @@ encoder:
   freeze: true
   finetune_weight: 1.0
   weights: null
+  qk_norm: true
 dit:
-  residual: true
+  residual: false
   cond:
   - baseline
   baseline_rank: 32
@@ -54,12 +55,13 @@ dit:
   - 20.0
   learnable_timescales: true
   month_embed_dim: 32
-  cond_dim: 256
-  hidden: 192
+  cond_dim: 128
+  hidden: 128
   depth: 4
-  heads: 6
-  mlp_ratio: 4.0
+  heads: 4
+  mlp_ratio: 2.0
   dropout: 0.1
+  qk_norm: true
   context_len: 120
   context_lengths: []
   p_no_context: 0.2
@@ -67,6 +69,16 @@ dit:
   n_flow_steps: 50
   ctx_offset_std: 0.2
   residual_norm: true
+climate:
+  enabled: true
+  hidden: 32
+  layers: 2
+  heads: 2
+  ff_mult: 2
+  dropout: 0.0
+  clock: []
+  qk_norm: true
+  pool: mean
 cnp:
   z_dim: 0
   context_len: 600

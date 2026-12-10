@@ -25,6 +25,16 @@ what a per-ESM pattern scaling needs). A context point is one month: the
 normalised tas and pr of all regions, the GSAT of its year (standardised with
 the g feature's statistics) and sin/cos of the calendar month.
 
+QK normalisation (`encoder.qk_norm`): the Transformer is then our own causal
+pre-norm stack (`CausalTransformer`: LayerNorm on q and k per head, GELU
+feed-forward, no final LayerNorm, as the study's) instead of `nn.TransformerEncoder`; without
+it, the study's architecture (and old encoder.pt files) unchanged.
+
+`ClimateEncoder`: a second, small causal Transformer over the same kind of
+features, trained end to end by the DiT's flow loss (stage 2) rather than on
+the forced mean. Its states, pooled over a DiT window, condition every DiT
+block through adaLN (see model.py).
+
 Pre-training (`pretrain`) follows `NNResponse.fit`: MSE over all outputs,
 members drawn with equal total weight per scenario, AdamW, cosine decay,
 gradient clipping 1, early stopping on the held-out members. Differences from
@@ -40,6 +50,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from proto_scales.ssm_dit_model.dit import Attention
 
 CLOCK_FEATS = ("t", "cum", "mean")
 N_BASE_FEATS = 6
@@ -94,17 +106,57 @@ class CNPContextEncoder(nn.Module):
         return mu, self.sigma_min + (1.0 - self.sigma_min) * F.softplus(s)
 
 
+class CausalBlock(nn.Module):
+    """Pre-norm Transformer layer with a causal mask and QK normalisation."""
+
+    def __init__(self, hidden, heads, ff_mult=2, dropout=0.0, qk_norm=True):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(hidden)
+        self.attn = Attention(hidden, heads, dropout, qk_norm=qk_norm, causal=True)
+        self.norm2 = nn.LayerNorm(hidden)
+        self.ff = nn.Sequential(nn.Linear(hidden, ff_mult * hidden), nn.GELU(),
+                                nn.Dropout(dropout), nn.Linear(ff_mult * hidden, hidden))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        x = x + self.drop(self.attn(self.norm1(x)))
+        return x + self.drop(self.ff(self.norm2(x)))
+
+
+class CausalTransformer(nn.Module):
+    """[B, Y, H] -> [B, Y, H]: `layers` CausalBlocks. No positional encoding
+    (as the study's encoder): with a causal mask the position is implicit,
+    and the response should not depend on the calendar. No final LayerNorm:
+    it removes the amplitude of each year's state, which the baseline head
+    needs (a synthetic two-ESM fit reached half the amplitude with it)."""
+
+    def __init__(self, hidden, layers=2, heads=4, ff_mult=2, dropout=0.0, qk_norm=True):
+        super().__init__()
+        self.blocks = nn.ModuleList([CausalBlock(hidden, heads, ff_mult, dropout, qk_norm)
+                                     for _ in range(layers)])
+
+    def forward(self, x):
+        for blk in self.blocks:
+            x = blk(x)
+        return x
+
+
 class GSATTransformer(nn.Module):
     """One seed: `SeqNet(kind="transformer")` returning (output, state);
     with `z_dim` > 0 also its CNP encoder and the z_cnp input / FiLM layers."""
 
     def __init__(self, n_feat, n_out, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0,
-                 z_dim=0, point_dim=0, cnp_r_dim=128, cnp_hidden=256, sigma_min=0.1):
+                 z_dim=0, point_dim=0, cnp_r_dim=128, cnp_hidden=256, sigma_min=0.1,
+                 qk_norm=False):
         super().__init__()
         self.inp = nn.Linear(n_feat, hidden)
-        layer = nn.TransformerEncoderLayer(hidden, heads, ff_mult * hidden, dropout=dropout,
-                                           batch_first=True, norm_first=True)
-        self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.qk_norm = bool(qk_norm)
+        if self.qk_norm:
+            self.enc = CausalTransformer(hidden, layers, heads, ff_mult, dropout, qk_norm=True)
+        else:
+            layer = nn.TransformerEncoderLayer(hidden, heads, ff_mult * hidden, dropout=dropout,
+                                               batch_first=True, norm_first=True)
+            self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.head = nn.Linear(hidden + n_feat, n_out)
         self.z_dim = int(z_dim)
         if self.z_dim:
@@ -114,13 +166,16 @@ class GSATTransformer(nn.Module):
 
     def forward(self, x, z=None):
         Y = x.shape[1]
-        mask = torch.triu(torch.full((Y, Y), float("-inf"), device=x.device), 1)
         e = self.inp(x)
         if self.z_dim:
             if z is None:
                 raise ValueError("this encoder needs z_cnp (a multi-ESM run)")
             e = e + self.z_in(z)[:, None]
-        h = self.enc(e, mask=mask)
+        if self.qk_norm:
+            h = self.enc(e)
+        else:
+            mask = torch.triu(torch.full((Y, Y), float("-inf"), device=x.device), 1)
+            h = self.enc(e, mask=mask)
         if self.z_dim:
             gamma, beta = self.z_film(z)[:, None].chunk(2, dim=-1)
             h = h * (1.0 + gamma) + beta
@@ -133,7 +188,7 @@ class GSATEncoder(nn.Module):
 
     def __init__(self, n_channels, hidden=64, layers=2, heads=4, ff_mult=2, dropout=0.0,
                  clock=(), seeds=3, monthly=False, z_dim=0, cnp_r_dim=128, cnp_hidden=256,
-                 sigma_min=0.1):
+                 sigma_min=0.1, qk_norm=False):
         super().__init__()
         bad = set(clock) - set(CLOCK_FEATS)
         if bad:
@@ -149,7 +204,8 @@ class GSATEncoder(nn.Module):
         self.esm_dim = self.z_dim * seeds                        # all seeds' mu (DiT adaLN)
         self.net_kw = dict(hidden=hidden, layers=layers, heads=heads, ff_mult=ff_mult,
                            dropout=dropout, z_dim=self.z_dim, point_dim=self.point_dim,
-                           cnp_r_dim=cnp_r_dim, cnp_hidden=cnp_hidden, sigma_min=sigma_min)
+                           cnp_r_dim=cnp_r_dim, cnp_hidden=cnp_hidden, sigma_min=sigma_min,
+                           qk_norm=qk_norm)
         self.nets = nn.ModuleList([self.new_net() for _ in range(seeds)])
         self.register_buffer("feat_mu", torch.zeros(self.n_feat))
         self.register_buffer("feat_sd", torch.ones(self.n_feat))
@@ -163,7 +219,7 @@ class GSATEncoder(nn.Module):
         kw = {} if cc is None else dict(z_dim=cc.z_dim, cnp_r_dim=cc.r_dim,
                                         cnp_hidden=cc.hidden, sigma_min=cc.sigma_min)
         return cls(n_channels, ec.hidden, ec.layers, ec.heads, ec.ff_mult, ec.dropout,
-                   tuple(ec.clock), ec.seeds, ec.monthly, **kw)
+                   tuple(ec.clock), ec.seeds, ec.monthly, qk_norm=ec.qk_norm, **kw)
 
     def features(self, g):
         x = summary_features(g.to(self.feat_mu.dtype), self.clock)
@@ -206,6 +262,46 @@ class GSATEncoder(nn.Module):
                          for i, net in enumerate(self.nets)))
         base = torch.stack(outs).mean(0)
         return base.view(*base.shape[:2], self.periods, self.n_channels), torch.cat(hs, dim=-1)
+
+
+class ClimateEncoder(nn.Module):
+    """
+    End-to-end GSAT representation for the DiT's global adaLN conditioning:
+    annual GSAT path g [B, Y] (K, from the trajectory start) -> per-year
+    state [B, Y, hidden] of a small causal Transformer with QK-norm over the
+    standardised summary features (`summary_features`, its own `clock`).
+    Unlike the baseline encoder it has no target of its own: the DiT's flow
+    loss trains it, so it can carry whatever of the GSAT history the
+    generated field needs beyond the forced mean (changes of variability,
+    of the seasonal cycle, of the spatial covariance; corrections of the
+    baseline where it is biased). `set_feature_stats` from the training paths
+    before training.
+    """
+
+    def __init__(self, hidden=32, layers=2, heads=2, ff_mult=2, dropout=0.0, clock=(),
+                 qk_norm=True):
+        super().__init__()
+        bad = set(clock) - set(CLOCK_FEATS)
+        if bad:
+            raise ValueError(f"unknown clock features {bad}; choose from {CLOCK_FEATS}")
+        self.clock = tuple(clock)
+        self.n_feat = N_BASE_FEATS + len(self.clock)
+        self.out_dim = hidden
+        self.inp = nn.Linear(self.n_feat, hidden)
+        self.enc = CausalTransformer(hidden, layers, heads, ff_mult, dropout, qk_norm)
+        self.register_buffer("feat_mu", torch.zeros(self.n_feat))
+        self.register_buffer("feat_sd", torch.ones(self.n_feat))
+
+    @classmethod
+    def from_config(cls, cc):
+        return cls(cc.hidden, cc.layers, cc.heads, cc.ff_mult, cc.dropout, tuple(cc.clock),
+                   cc.qk_norm)
+
+    set_feature_stats = GSATEncoder.set_feature_stats
+    features = GSATEncoder.features
+
+    def forward(self, g):
+        return self.enc(self.inp(self.features(g)))
 
 
 def _pad(arrs, fill=0.0):

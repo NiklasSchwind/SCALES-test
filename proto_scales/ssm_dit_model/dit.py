@@ -22,6 +22,12 @@ Conditioning
 Two paths, because the two conditioning signals have different structure:
   - the diffusion timestep is global per sample -> adaLN-Zero modulation
   - z / memory / seasonality vary per timestep -> added to the token embeddings
+
+QK normalisation (`qk_norm`, off by default so old state dicts load): q and k
+of every head pass a LayerNorm over the head dimension before the dot product
+(as in ViT-22B / SD3), which bounds the attention logits and keeps small
+models trained with large learning rates stable. `Attention(causal=True)` is
+the same layer with a causal mask (the GSAT encoders of scales_dit).
 """
 
 import math
@@ -60,25 +66,32 @@ class TimestepEmbedder(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(self, hidden, heads, dropout=0.0):
+    def __init__(self, hidden, heads, dropout=0.0, qk_norm=False, causal=False):
         super().__init__()
         self.dropout = float(dropout)
         if hidden % heads != 0:
             raise ValueError("hidden must be divisible by heads")
         self.heads = heads
         self.head_dim = hidden // heads
+        self.causal = bool(causal)
         self.qkv = nn.Linear(hidden, 3 * hidden, bias=True)
         self.proj = nn.Linear(hidden, hidden)
+        self.qk_norm = bool(qk_norm)
+        if self.qk_norm:
+            self.q_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
+            self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
 
     def forward(self, x):
         B, T, C = x.shape
         qkv = self.qkv(x).reshape(B, T, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
-        # Full (non-causal) attention: the denoiser sees the whole window at
-        # once, including the observed context on both sides of any gap. That is
-        # what makes this outpainting rather than autoregression.
+        if self.qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
+        # Full (non-causal) attention in the DiT: the denoiser sees the whole
+        # window at once, including the observed context on both sides of any
+        # gap. That is what makes this outpainting rather than autoregression.
         out = F.scaled_dot_product_attention(
-            q, k, v, dropout_p=self.dropout if self.training else 0.0)
+            q, k, v, dropout_p=self.dropout if self.training else 0.0, is_causal=self.causal)
         out = out.transpose(1, 2).reshape(B, T, C)
         return self.proj(out)
 
@@ -88,11 +101,11 @@ class DiTBlock(nn.Module):
     hidden layer, training only (as in the ScalesMesh DiT). No parameters, so
     state dicts do not depend on it."""
 
-    def __init__(self, hidden, heads, mlp_ratio=4.0, dropout=0.0):
+    def __init__(self, hidden, heads, mlp_ratio=4.0, dropout=0.0, qk_norm=False):
         super().__init__()
         self.dropout = float(dropout)
         self.norm1 = nn.LayerNorm(hidden, elementwise_affine=False, eps=1e-6)
-        self.attn = Attention(hidden, heads, dropout)
+        self.attn = Attention(hidden, heads, dropout, qk_norm=qk_norm)
         self.norm2 = nn.LayerNorm(hidden, elementwise_affine=False, eps=1e-6)
         mlp_hidden = int(hidden * mlp_ratio)
         self.mlp = nn.Sequential(
@@ -150,7 +163,7 @@ class DiT1D(nn.Module):
     """
 
     def __init__(self, in_channels, cond_dim, max_len, hidden=384, depth=8, heads=6,
-                 mlp_ratio=4.0, dropout=0.0):
+                 mlp_ratio=4.0, dropout=0.0, qk_norm=False):
         super().__init__()
         self.in_channels = in_channels
         self.max_len = max_len
@@ -160,7 +173,7 @@ class DiT1D(nn.Module):
         self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden))
         nn.init.normal_(self.pos_embed, std=0.02)
         self.t_embed = TimestepEmbedder(hidden)
-        self.blocks = nn.ModuleList([DiTBlock(hidden, heads, mlp_ratio, dropout)
+        self.blocks = nn.ModuleList([DiTBlock(hidden, heads, mlp_ratio, dropout, qk_norm)
                                      for _ in range(depth)])
         self.final = FinalLayer(hidden, in_channels)
 
