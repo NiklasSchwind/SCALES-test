@@ -199,8 +199,13 @@ def main():
               f"with p {dc.p_no_context}; validation and sampling {dc.context_len // 12} yr")
         print(f"[model] params {n_par:,} | trainable {n_tr:,}")
 
-    model = DDP(raw, **({"device_ids": [rank], "output_device": rank}
-                        if device.type == "cuda" else {})) if distributed else raw
+    # find_unused_parameters: some parameters get no gradient in some steps
+    # (the field memory when a step draws no context, p_no_context; the
+    # encoder's baseline head with finetune_weight 0), which DDP otherwise
+    # rejects at the next step
+    model = DDP(raw, find_unused_parameters=True,
+                **({"device_ids": [rank], "output_device": rank}
+                   if device.type == "cuda" else {})) if distributed else raw
     ema = ModelEMA(raw, decay=tc.ema_decay)
     params = [p for p in raw.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=tc.lr, weight_decay=tc.weight_decay)
