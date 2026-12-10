@@ -76,7 +76,8 @@ climate:
   heads: 2
   ff_mult: 2
   dropout: 0.0
-  clock: []
+  clock:
+  - cum
   qk_norm: true
   pool: mean
 cnp:

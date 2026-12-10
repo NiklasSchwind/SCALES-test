@@ -26,7 +26,7 @@ dit      full field (`residual: false`, 2026-12-10): the baseline is only
          4.0 / 256), dropout 0.1, QK normalisation.
 climate  end-to-end GSAT representation (2026-12-10): a small causal
          Transformer (hidden 32, 2 layers, 2 heads, QK-norm) over the GSAT
-         summary features, trained by the DiT's flow loss; its states pooled
+         summary features plus accumulated warming (`clock: [cum]`), trained by the DiT's flow loss; its states pooled
          over each DiT window condition every DiT block through adaLN
          (added to the diffusion-time embedding). The baseline is kept: it
          still sets the level, the climate vector removes the forced-mean
@@ -164,7 +164,9 @@ class ClimateConfig:
     heads: int = 2
     ff_mult: int = 2
     dropout: float = 0.0
-    clock: List[str] = field(default_factory=list)   # subset of ["t", "cum", "mean"]
+    # subset of ["t", "cum", "mean"]; cum = accumulated warming (sum of
+    # annual GSAT since the trajectory start / 100), the slow-reservoir signal
+    clock: List[str] = field(default_factory=lambda: ["cum"])
     qk_norm: bool = True
     pool: str = "mean"                        # "mean" | "last"
 
