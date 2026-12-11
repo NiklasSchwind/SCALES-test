@@ -1,0 +1,78 @@
+# scales_original_dit defaults (same as config.py): the MISCH-MASCH settings
+# (github.com/NiklasSchwind/MischMasch, commit 8235e89) with flow matching, on our
+# data. Copy and edit; keys left out keep their defaults. SSP126 is not in the
+# scenario list, so it is held out. Overrides: --set section.key=value
+data:
+  esm: ACCESS-ESM1-5
+  esms: []
+  cluster: IIASA
+  path: null
+  scenarios:
+  - ssp585
+  - esm-1pct-brch-1000pgc-from-025
+  - esm-1pct-brch-750pgc-from-025
+  - esm-1pct-brch-2000pgc-from-025
+  - ssp460
+  - ssp245
+  - ssp534-over
+  - abrupt-4xco2
+  - flat10-cdr-from-025
+  - flat10-zec-from-025
+  - flat10-from-025
+  - ssp370
+  add_scenarios: []
+  rm_scenarios: []
+  max_members: null
+  cache: null
+crop:
+  window: 240
+  january_start: false
+  pr_transform: signed_cbrt
+  context_lengths: []
+  p_no_context: 0.2
+  split: group
+  val_fraction: 0.15
+  seed: 0
+  inference_stride: null
+model:
+  d_model: 192
+  depth: 4
+  n_heads: 8
+  mlp_ratio: 4.0
+  dropout: 0.1
+  max_window: 256
+  qk_norm: true
+  gmt_d_model: 128
+  gmt_depth: 4
+  gmt_heads: 4
+  gmt_max_years: 2048
+  use_elapsed_time_feature: true
+  cond_dim: 512
+  n_esm: 1
+flow:
+  time_scale: 1000.0
+  sample_steps: 100
+train:
+  batch_size: 64
+  lr: 0.0002
+  weight_decay: 0.01
+  betas:
+  - 0.9
+  - 0.99
+  ema_decay: 0.999
+  max_steps: 25000
+  warmup_steps: 500
+  grad_clip: 1.0
+  log_every: 100
+  val_every: 500
+  ckpt_every: 2000
+  num_workers: 4
+  device: cuda
+  amp: true
+  val_batches: 40
+  save_best: true
+  early_stop_patience: 12
+  spike_abort_ratio: 1.25
+  skip_nonfinite_grads: true
+  out_root: outputs_scales_original_dit
+  tag: ''

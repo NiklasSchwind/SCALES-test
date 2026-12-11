@@ -75,6 +75,7 @@ import torch
 
 from proto_scales.ssm_dit_model.annual_elbo_dit import load_elbo_dit_annual
 from proto_scales.scales_dit.model import load_scales_dit_annual
+from proto_scales.scales_original_dit.model import load_scales_original_dit_annual
 from proto_scales.ssm_dit_model.annual_ssm import to_annual
 from proto_scales.ssm_dit_model.ens_mean_bias import ensemble_mean_bias
 from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
@@ -188,7 +189,14 @@ def main():
 
     # a scales_dit run (GSAT Transformer baseline, no SSM) has the same API
     is_scales_dit = os.path.exists(os.path.join(args.run_dir, "config.yaml"))
-    loader = load_scales_dit_annual if is_scales_dit else load_elbo_dit_annual
+    # a scales_original_dit run (MISCH-MASCH network, flow matching): config.yaml
+    # with a "crop" section and best.pt / last.pt; no forced-response output
+    is_original = is_scales_dit and any(
+        os.path.exists(os.path.join(args.run_dir, f)) for f in ("best.pt", "last.pt"))
+    if is_original:
+        loader = load_scales_original_dit_annual
+    else:
+        loader = load_scales_dit_annual if is_scales_dit else load_elbo_dit_annual
     model, tas_sc, pr_sc, u_sc = loader(
         args.run_dir, R, u_dim=1, device=args.device,
         ema=not args.raw_weights, checkpoint=ckpt)
@@ -199,7 +207,9 @@ def main():
     block_yr = model.block_len // MONTHS
     if is_scales_dit:
         # no field encoder: the "(full)" read would repeat the same forecast
-        has_pr_head, enc_desc = True, "no field encoder; 'SSM emit' = GSAT-encoder baseline"
+        has_pr_head, enc_desc = True, ("no forced-response output (no 'SSM emit' curve)"
+                                       if is_original else
+                                       "no field encoder; 'SSM emit' = GSAT-encoder baseline")
         args.no_full_history = True
         # history passed: the DiT context, or the z_cnp context set if longer
         # (multi-ESM); u_pre the rest
@@ -212,7 +222,8 @@ def main():
         enc_yr = getattr(model, "enc_context_len", n_ctx) // MONTHS
         enc_desc = (f"encoder context {enc_yr} yr | enc_window_years "
                     f"{int(ssm.enc_window_years)}")
-    print(f"[model] {'scales_dit' if is_scales_dit else 'SSM+DiT'} | DiT context {ctx_yr} yr | "
+    kind = "scales_original_dit" if is_original else ("scales_dit" if is_scales_dit else "SSM+DiT")
+    print(f"[model] {kind} | DiT context {ctx_yr} yr | "
           f"{enc_desc} | block {block_yr} yr | device {dev} | "
           f"flow steps {args.n_steps or model.n_flow_steps}"
           f"{'' if args.n_steps else ' (model default)'} | "
@@ -272,7 +283,8 @@ def main():
                 tas_m, pr_m = model.ssm_mean(
                     tas_h[:1], pr_h[:1], u_h[:1], u_fut[:1], enc_months=enc_m,
                     u_pre=None if u_pre is None else u_pre[:1])
-                curves["tas"][f"SSM emit{sfx}"] = to_phys(tas_m[0].cpu().numpy(), tas_sc)
+                if tas_m is not None:          # None: model without a forced-response output
+                    curves["tas"][f"SSM emit{sfx}"] = to_phys(tas_m[0].cpu().numpy(), tas_sc)
                 if pr_m is not None:
                     curves["pr"][f"SSM emit{sfx}"] = to_phys(pr_m[0].cpu().numpy(), pr_sc)
 

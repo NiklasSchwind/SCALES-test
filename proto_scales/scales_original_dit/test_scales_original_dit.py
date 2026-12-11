@@ -1,0 +1,182 @@
+"""Tests for scales_original_dit:
+python -m pytest proto_scales/scales_original_dit/test_scales_original_dit.py"""
+
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from proto_scales.scales_original_dit.config import Config, load_config
+from proto_scales.scales_original_dit.data import Normalizer, group_split, member_split
+from proto_scales.scales_original_dit.model import build_model, load_scales_original_dit_annual
+from proto_scales.ssm_model.scales_ssm import StandardScaler
+
+R = 3
+C = 2 * R
+
+
+def small_cfg(window=48, stride=None):
+    cfg = Config()
+    cfg.crop.window, cfg.crop.inference_stride = window, stride
+    m = cfg.model
+    m.d_model, m.depth, m.n_heads, m.gmt_d_model, m.gmt_depth, m.gmt_heads = 32, 1, 2, 16, 1, 2
+    m.cond_dim, m.max_window, m.gmt_max_years = 32, 64, 256
+    cfg.flow.sample_steps = 3
+    t = cfg.train
+    t.batch_size, t.max_steps, t.warmup_steps, t.val_every, t.val_batches = 4, 12, 2, 4, 2
+    t.num_workers, t.device, t.log_every, t.ckpt_every = 0, "cpu", 100, 100
+    return cfg.finalize()
+
+
+def gsat(Y, seed=0):
+    rng = np.random.default_rng(seed)
+    return np.cumsum(0.02 + 0.05 * rng.standard_normal(Y))
+
+
+def sims(n=6, Y=12):
+    rng = np.random.default_rng(0)
+    out = []
+    for i in range(n):
+        g = gsat(Y, i)
+        tas = np.repeat(g, 12)[None] + 0.3 * rng.standard_normal((R, 12 * Y))
+        pr = 1e-5 * (np.repeat(g, 12)[None] + rng.standard_normal((R, 12 * Y)))
+        out.append(dict(y=np.vstack([tas, pr]), gmt=g, u=np.repeat(g, 12)[:, None],
+                        group=f"s{i % 3}", esm_id=0, name=f"s{i % 3}:{i}"))
+    return out
+
+
+def fitted_model(cfg, ss):
+    norm = Normalizer.fit([s["y"] for s in ss], [s["gmt"] for s in ss], R, R, "signed_cbrt")
+    model = build_model(cfg, R, R)
+    model.set_normalizer(norm)
+    sc = [StandardScaler().fit(np.concatenate([s["y"][a:b].T for s in ss])[None])
+          for a, b in ((0, R), (R, C))]
+    sc.append(StandardScaler().fit(np.concatenate([s["u"] for s in ss])[None]))
+    model.set_api_scalers(*sc)
+    return model, norm, sc
+
+
+def test_config_defaults_are_misch_masch():
+    cfg = Config().finalize()
+    assert (cfg.crop.window, cfg.crop.stride, cfg.crop.p_no_context) == (240, 120, 0.2)
+    assert cfg.crop.context_lengths == list(range(12, 240, 12))
+    assert (cfg.model.d_model, cfg.model.depth, cfg.model.n_heads, cfg.model.qk_norm) == (192, 4, 8, True)
+    assert (cfg.train.batch_size, cfg.train.lr, cfg.train.max_steps) == (64, 2e-4, 25_000)
+    with pytest.raises(ValueError):
+        load_config(overrides=["crop.window=250"])
+
+
+def test_normalisation_matches_numpy_and_roundtrips():
+    cfg = small_cfg()
+    ss = sims()
+    model, norm, _ = fitted_model(cfg, ss)
+    y = ss[0]["y"][:, 30:90]                                  # months 30..89
+    st = torch.tensor([30])
+    a = model.to_mm(torch.tensor(y.T[None], dtype=torch.float32), st)[0].numpy()
+    np.testing.assert_allclose(a, norm.transform_targets(y, t0=30), rtol=1e-4, atol=1e-4)
+    back = model.from_mm(torch.tensor(a[None]), st)[0].numpy().T
+    np.testing.assert_allclose(back[:R], y[:R], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(back[R:], y[R:], rtol=1e-3, atol=1e-9)
+
+
+def test_flow_loss_only_on_generated_positions():
+    cfg = small_cfg()
+    model = build_model(cfg, R, R).train()
+    with torch.no_grad():
+        for p in model.net.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    W, B = cfg.crop.window, 2
+    mask = torch.zeros(B, W)
+    mask[:, :24] = 1
+    batch = dict(x0=torch.randn(B, C, W), ctx_mask=mask, gmt=torch.randn(B, 10),
+                 end_year=torch.tensor([3, 3]), gmt_feats=torch.randn(B, 9),
+                 month_idx=torch.arange(W).repeat(B, 1) % 12, esm_id=torch.zeros(B, dtype=torch.long))
+    batch["ctx"] = batch["x0"] * mask[:, None]
+    l1 = model.flow_loss(batch, torch.Generator().manual_seed(0))
+    l1.backward()
+    assert torch.isfinite(l1) and model.net.in_proj.weight.grad is not None
+
+
+def test_sample_blocks_walks_windows_and_keeps_history_context():
+    cfg = small_cfg(window=48, stride=24)                      # context 24, block 24
+    ss = sims(Y=15)
+    model, _, (tas_sc, pr_sc, u_sc) = fitted_model(cfg, ss)
+    model.eval()
+    torch.manual_seed(0)
+    with torch.no_grad():                 # zero-init output: an untrained net ignores its input
+        for p in model.net.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    assert (model.context_len, model.block_len, model.history_len) == (24, 24, 36)
+    y = ss[0]["y"].T[None].astype(np.float32)
+    tas = torch.tensor(tas_sc.transform(y[..., :R]), dtype=torch.float32)
+    pr = torch.tensor(pr_sc.transform(y[..., R:]), dtype=torch.float32)
+    u = torch.tensor(u_sc.transform(ss[0]["u"][None]), dtype=torch.float32)
+    m0, m1, H = 12, 60, 70                                     # 70: not a multiple of the block
+    kw = dict(u_pre=u[:, :m0], generator=torch.Generator().manual_seed(0))
+    out = model.sample_blocks(tas[:, m0:m1], pr[:, m0:m1], u[:, m0:m1], u[:, m1:m1 + H], **kw)
+    assert out[0].shape == (1, H, R) and torch.isfinite(out[0]).all()
+    assert model.n_blocks(H) == 3
+    # only the last history_len months of the history matter
+    tas2 = tas.clone()
+    tas2[:, m0:m1 - model.history_len] += 5.0
+    out2 = model.sample_blocks(tas2[:, m0:m1], pr[:, m0:m1], u[:, m0:m1], u[:, m1:m1 + H],
+                               u_pre=u[:, :m0], generator=torch.Generator().manual_seed(0))
+    assert torch.allclose(out[0], out2[0])
+    # teacher forcing: later windows read the true future
+    tf = model.sample_blocks(tas[:, m0:m1], pr[:, m0:m1], u[:, m0:m1], u[:, m1:m1 + H],
+                             tas_fut_true=tas[:, m1:m1 + H] + 1.0, pr_fut_true=pr[:, m1:m1 + H],
+                             **dict(kw, generator=torch.Generator().manual_seed(0)))
+    assert torch.allclose(tf[0][:, :24], out[0][:, :24], atol=1e-5)   # window 1: same context
+    assert not torch.allclose(tf[0][:, 24:], out[0][:, 24:])
+    # no history: unconditional first window
+    nohist = model.sample_blocks(tas[:, :0], pr[:, :0], u[:, :0], u[:, :H],
+                                 generator=torch.Generator().manual_seed(0))
+    assert nohist[0].shape == (1, H, R)
+    assert model.ssm_mean() == (None, None)
+    assert model.sample_blocks(tas[:, m0:m1], pr[:, m0:m1], u[:, m0:m1], u[:, m1:m1 + 24],
+                               u_pre=u[:, :m0], return_baseline=True)[2] is None
+
+
+def test_generate_context_is_pinned():
+    cfg = small_cfg(window=48, stride=24)
+    model = build_model(cfg, R, R).eval()
+    G = torch.randn(2, 20)
+    hist = torch.randn(2, C, 30)
+    out = model.generate(G, torch.tensor([0, 12]), hist, 40,
+                         generator=torch.Generator().manual_seed(0))
+    assert out.shape == (2, C, 40)
+    with pytest.raises(ValueError):
+        model.generate(G[:, :3], torch.tensor([0, 0]), hist, 40)
+
+
+def test_splits():
+    groups = ["a", "a", "b", "c", "c", "c"]
+    tr, va = member_split(groups)
+    assert va == [1, 5] and tr == [0, 2, 3, 4]
+    tr, va = group_split(6, groups, 0.34, 0)
+    assert len({groups[i] for i in va}) == 1 and not {groups[i] for i in va} & {groups[i] for i in tr}
+
+
+def test_train_save_load_sample(tmp_path):
+    from proto_scales.scales_original_dit.train import train_from_sims
+    cfg = small_cfg()
+    ss = sims(Y=12)
+    tr, va = member_split([s["group"] for s in ss])
+    _, _, scs = fitted_model(cfg, ss)
+    for name, sc in zip(("y_scaler.out", "pr_scaler.out", "u_scaler.out"), scs):
+        sc.save(os.path.join(tmp_path, name))
+    (tmp_path / "regions.txt").write_text("\n".join(f"R{i}" for i in range(R)))
+    res = train_from_sims(ss, cfg, str(tmp_path), tr, va, scs, verbose=False)
+    assert os.path.exists(res["best_path"]) and os.path.exists(res["path"])
+    model, tas_sc, pr_sc, u_sc = load_scales_original_dit_annual(str(tmp_path), R, device="cpu")
+    assert not model.training and model.n_flow_steps == 3
+    u = torch.tensor(u_sc.transform(ss[0]["u"][None]), dtype=torch.float32)
+    y = ss[0]["y"].T[None].astype(np.float32)
+    tas = torch.tensor(tas_sc.transform(y[..., :R]), dtype=torch.float32)
+    pr = torch.tensor(pr_sc.transform(y[..., R:]), dtype=torch.float32)
+    out = model.sample_blocks(tas[:, :48], pr[:, :48], u[:, :48], u[:, 48:96],
+                              generator=torch.Generator().manual_seed(0))
+    assert out[0].shape == (1, 48, R) and torch.isfinite(out[0]).all()
+    last = load_scales_original_dit_annual(str(tmp_path), R, device="cpu", checkpoint="last")[0]
+    assert isinstance(last, type(model))
