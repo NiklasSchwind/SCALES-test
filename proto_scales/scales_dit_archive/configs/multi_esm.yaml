@@ -1,8 +1,8 @@
 # Multi-ESM scales_dit: five ESMs, SSP126 held out (not in the scenario list),
 # full-field DiT (the GSAT-transformer baseline as conditioning), z_cnp per ESM.
 # Everything not set here is the default (configs/default.yaml).
-#   torchrun --nproc_per_node=4 -m proto_scales.scales_dit.train \
-#       --config proto_scales/scales_dit/configs/multi_esm.yaml --set train.tag=multi_ho_ssp126
+#   torchrun --nproc_per_node=4 -m proto_scales.scales_dit_archive.train \
+#       --config proto_scales/scales_dit_archive/configs/multi_esm.yaml --set train.tag=multi_ho_ssp126
 data:
   esms: [ACCESS-ESM1-5, CanESM5, IPSL-CM6A-LR, MIROC6, MPI-ESM1-2-LR]
   # the single-ESM list (TRAIN_SCENARIOS); scenarios an ESM lacks are skipped.

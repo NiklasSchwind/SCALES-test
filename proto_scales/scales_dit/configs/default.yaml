@@ -1,5 +1,7 @@
-# scales_dit defaults (same as config.py). Copy and edit for a run; keys left
-# out keep their defaults. Overrides on the command line: --set section.key=value
+# scales_dit defaults (same as config.py): the MISCH-MASCH settings
+# (github.com/NiklasSchwind/MischMasch, commit 8235e89) with flow matching, on our
+# data. Copy and edit; keys left out keep their defaults. SSP126 is not in the
+# scenario list, so it is held out. Overrides: --set section.key=value
 data:
   esm: ACCESS-ESM1-5
   esms: []
@@ -22,89 +24,59 @@ data:
   rm_scenarios: []
   max_members: null
   cache: null
-encoder:
-  hidden: 64
-  layers: 2
-  heads: 4
-  ff_mult: 2
-  dropout: 0.0
-  clock: []
-  monthly: true
-  seeds: 3
-  steps: 1500
-  lr: 0.003
-  weight_decay: 0.0001
-  batch: 32
-  val_every: 50
-  log_every: 100
-  grad_clip: 1.0
-  freeze: true
-  finetune_weight: 1.0
-  weights: null
-  qk_norm: true
-dit:
-  residual: false
-  cond:
-  - baseline
-  baseline_rank: 32
-  hidden_rank: 32
-  field_memory_rank: 32
-  timescales_years:
-  - 1.0
-  - 5.0
-  - 20.0
-  learnable_timescales: true
-  month_embed_dim: 32
-  cond_dim: 128
-  hidden: 128
-  depth: 4
-  heads: 4
-  mlp_ratio: 2.0
-  dropout: 0.1
-  qk_norm: true
-  context_len: 120
+crop:
+  window: 240
+  january_start: false
+  pr_transform: signed_cbrt
+  norm: monthly
   context_lengths: []
   p_no_context: 0.2
-  block_len: 120
-  n_flow_steps: 50
-  ctx_offset_std: 0.2
-  residual_norm: true
-climate:
-  enabled: true
-  hidden: 32
-  layers: 2
-  heads: 2
-  ff_mult: 2
-  dropout: 0.0
-  clock:
-  - cum
+  split: group
+  val_fraction: 0.15
+  seed: 0
+  val_scenarios: []
+  inference_stride: null
+model:
+  d_model: 192
+  depth: 4
+  n_heads: 8
+  mlp_ratio: 4.0
+  dropout: 0.1
+  max_window: 256
   qk_norm: true
-  pool: last
-cnp:
-  z_dim: 0
-  context_len: 600
-  r_dim: 128
-  hidden: 256
-  sigma_min: 0.1
-  kl_weight: 0.001
+  gmt_d_model: 128
+  gmt_depth: 4
+  gmt_heads: 4
+  gmt_pool: last
+  cum_feature: leaky
+  cum_tau: 1000.0
+  mean_feature: true
+  cond_dim: 512
+  n_esm: 1
+flow:
+  time_scale: 1000.0
+  sample_steps: 100
 train:
-  horizon: 1200
-  blocks_per_step: 2
-  stride: 7
-  batch_size: 8
-  epochs: 400
-  lr: 0.0001
-  weight_decay: 0.0001
+  batch_size: 64
+  lr: 0.0002
+  weight_decay: 0.01
+  betas:
+  - 0.9
+  - 0.99
+  ema_decay: 0.999
+  max_steps: 25000
   warmup_steps: 500
   grad_clip: 1.0
-  ema_decay: 0.999
-  scenario_balance: true
-  ckpt_every: 10
   log_every: 100
-  seed: 0
-  samples_per_epoch: null
-  patience: null
-  min_epochs: 0
+  val_every: 500
+  ckpt_every: 2000
+  num_workers: 4
+  device: cuda
+  amp: true
+  val_batches: 40
+  save_best: true
+  early_stop_patience: 12
+  spike_abort_ratio: 1.25
+  skip_nonfinite_grads: true
   out_root: outputs_scales_dit
   tag: ''
-  weights: null

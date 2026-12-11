@@ -1,2 +1,4 @@
-"""scales_dit: outpainting DiT conditioned on a causal GSAT Transformer (no SSM).
-See model.py for the design, config.py for the hyperparameters, train.py to train."""
+"""scales_dit: MISCH-MASCH network and training strategy with rectified flow,
+no clock and a bounded cumulative-GMT feature, behind our inference API
+(`load_scales_dit_annual`). See model.py. The earlier scales_dit (GSAT
+Transformer baseline + DiT) is in scales_dit_archive."""

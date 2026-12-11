@@ -27,7 +27,7 @@ QK normalisation (`qk_norm`, off by default so old state dicts load): q and k
 of every head pass a LayerNorm over the head dimension before the dot product
 (as in ViT-22B / SD3), which bounds the attention logits and keeps small
 models trained with large learning rates stable. `Attention(causal=True)` is
-the same layer with a causal mask (the GSAT encoders of scales_dit).
+the same layer with a causal mask (the GSAT encoders of scales_dit_archive).
 """
 
 import math

@@ -1,373 +1,299 @@
 """
-Train scales_dit: stage 1 pre-trains the GSAT Transformer (the baseline),
-stage 2 trains the DiT on the residual around it.
+Train scales_dit: the MISCH-MASCH training loop
+(misch_masch/train.py, commit 8235e89) with the flow-matching loss, on our
+data (scales_dit_archive's loader).
 
-    # defaults (config.py), IIASA data
-    torchrun --nproc_per_node=1 -m proto_scales.scales_dit.train
-    # a config file, plus overrides
-    torchrun --nproc_per_node=1 -m proto_scales.scales_dit.train \
+    python -m proto_scales.scales_dit.train --set data.cluster=IIASA
+    python -m proto_scales.scales_dit.train \
         --config proto_scales/scales_dit/configs/default.yaml \
         --set data.cluster=ASC --set train.tag=ho_ssp126
-    # without torchrun (single process, CPU or one GPU)
-    python -m proto_scales.scales_dit.train --set data.cluster=LOCAL
 
-All hyperparameters are in the config; the command line only takes the file
-and `--set section.key=value` overrides (YAML syntax for values: numbers,
-true/false, null, [a, b]). The resolved config is written to the run
-directory and is what `load_scales_dit` rebuilds the model from.
+Single process, one GPU (as theirs). The strategy is theirs: crops at every
+month start, AdamW (betas 0.9/0.99) with warm-up and a cosine to 5% of the
+LR over train.max_steps, bf16 autocast on CUDA, gradient clipping, steps
+with a non-finite gradient norm skipped, EMA of the weights; every val_every
+steps the RAW model's loss on a fixed random subset of validation crops (same
+crops, contexts, flow times and noise every time) decides: best.pt on
+improvement, stop after early_stop_patience validations without one, abort
+when it exceeds the best by spike_abort_ratio. Inference uses the EMA
+weights of best.pt.
 
 Run directory (<train.out_root>/scales_dit_<time>[_<tag>]):
-    config.yaml, train_scenarios.txt, regions.txt, y_scaler.out, pr_scaler.out,
-    encoder.pt (stage 1), model_out (best EMA), checkpoints/.
-Several ESMs (z_cnp, see model.py):
-    torchrun --nproc_per_node=4 -m proto_scales.scales_dit.train \
-        --config proto_scales/scales_dit/configs/multi_esm.yaml --set train.tag=multi_ho_ssp126
-
-To reuse a pre-trained encoder (skip stage 1): --set encoder.weights=<run>/encoder.pt.
-Its outputs are in that run's normalised units: keep the same data, scenarios
-and split (the scalers are refit and compared with the ones next to it).
+    config.yaml, regions.txt, train_scenarios.txt, split.txt,
+    y_scaler.out, pr_scaler.out, u_scaler.out (our StandardScalers, for the
+    inference API), best.pt, last.pt (model, ema, normalizer, config, step).
 """
 
 import argparse
 import math
 import os
+import time
 from datetime import datetime
 
 import numpy as np
 import torch
-import torch.distributed as dist
-import torch.nn as nn
-from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.utils.data import DataLoader, Subset
 
 from proto_scales.scales_dit.config import load_config
-from proto_scales.scales_dit.data import (CNPContextSampler, WindowDataset, fit_scalers,
-                                          load_members, prepare, split_members)
-from proto_scales.scales_dit.gsat_encoder import GSATEncoder, pretrain, z_separation
+from proto_scales.scales_dit.data import (CropDataset, Normalizer, collate,
+                                                   group_split, member_split,
+                                                   sims_from_members)
 from proto_scales.scales_dit.model import build_model
-from proto_scales.ssm_dit_model.annual_dit_training import ModelEMA
 
 
-def setup_dist():
-    """DDP under torchrun, a single process otherwise."""
-    use_cuda = torch.cuda.is_available()
-    rank = int(os.environ.get("LOCAL_RANK", 0))
-    distributed = "WORLD_SIZE" in os.environ
-    if distributed:
-        dist.init_process_group("nccl" if use_cuda else "gloo")
-    if use_cuda:
-        torch.cuda.set_device(rank)
-    device = torch.device(f"cuda:{rank}" if use_cuda else "cpu")
-    return distributed, rank, device
+class EMA:
+    """Exponential moving average of the state dict (MISCH-MASCH)."""
+
+    def __init__(self, model, decay=0.999):
+        self.decay = decay
+        self.shadow = {k: v.detach().clone().float() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model):
+        for k, v in model.state_dict().items():
+            s = self.shadow[k]
+            if v.dtype.is_floating_point:
+                s.mul_(self.decay).add_(v.detach().float(), alpha=1 - self.decay)
+            else:
+                s.copy_(v)
+
+    def state_dict(self):
+        return self.shadow
 
 
-def barrier(distributed):
-    if distributed:
-        dist.barrier()
+def lr_at(step, cfg):
+    t = cfg.train
+    if step < t.warmup_steps:
+        return t.lr * (step + 1) / max(t.warmup_steps, 1)
+    prog = (step - t.warmup_steps) / max(t.max_steps - t.warmup_steps, 1)
+    return t.lr * (0.5 * (1 + math.cos(math.pi * min(prog, 1.0))) * 0.95 + 0.05)
 
 
-def run_dir_for(cfg):
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    name = f"scales_dit_{stamp}" + (f"_{cfg.train.tag}" if cfg.train.tag else "")
-    return os.path.join(cfg.train.out_root, name)
+def _to_device(batch, device):
+    return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
-def check_scalers(src_dir, run_dir):
-    """Warn if a reused encoder was trained in other normalised units."""
-    from proto_scales.ssm_model.scales_ssm import StandardScaler
-    for f in ("y_scaler.out", "pr_scaler.out"):
-        a, b = os.path.join(src_dir, f), os.path.join(run_dir, f)
-        if not os.path.exists(a):
-            print(f"[warn] no {f} next to the encoder weights: cannot check its units")
-            continue
-        sa, sb = StandardScaler.from_file(a), StandardScaler.from_file(b)
-        if not (np.allclose(sa.mean_, sb.mean_) and np.allclose(sa.std_, sb.std_)):
-            print(f"[warn] {f} differs from the encoder run's: its baseline is in other "
-                  "normalised units (different data, scenarios or split)")
+def save_checkpoint(path, model, ema, normalizer, cfg, step, extra=None):
+    tmp = f"{path}.tmp"
+    torch.save(dict(step=step, model=model.state_dict(),
+                    ema=ema.state_dict() if ema is not None else None,
+                    normalizer=normalizer.state_dict(), config=cfg.to_dict(),
+                    extra=extra or {}), tmp)
+    os.replace(tmp, path)            # a killed job never leaves a half-written file
 
 
-def stage1(cfg, tr_items, va_items, n_channels, run_dir, device, is_main, distributed,
-           sampler=None):
-    """Pre-train (main rank) or load the GSAT encoder; every rank returns it."""
-    path = cfg.encoder.weights or os.path.join(run_dir, "encoder.pt")
-    if cfg.encoder.weights is None and is_main:
-        enc = pretrain(cfg.encoder, tr_items, va_items, n_channels, device=device,
-                       cc=cfg.cnp, sampler=sampler)
-        torch.save(enc.state_dict(), path)
-        print(f"[encoder] saved {path}")
-    barrier(distributed)
-    enc = GSATEncoder.from_config(cfg.encoder, n_channels, cfg.cnp)
-    enc.load_state_dict(torch.load(path, map_location="cpu"))
-    if cfg.encoder.weights is not None and is_main:
-        print(f"[encoder] loaded {path} (stage 1 skipped)")
-        check_scalers(os.path.dirname(os.path.abspath(path)), run_dir)
-    return enc.to(device).eval()
+def make_val_loader(ds_va, cfg):
+    """A FIXED random subset spread over every validation simulation."""
+    n = len(ds_va)
+    k = min(n, cfg.train.val_batches * cfg.train.batch_size)
+    rng = np.random.default_rng(cfg.crop.seed + 777)
+    idx = rng.permutation(n)[:k].tolist()
+    return DataLoader(Subset(ds_va, idx), batch_size=cfg.train.batch_size, shuffle=False,
+                      num_workers=0, collate_fn=collate, drop_last=False)
 
 
-def unpack(batch, device):
-    """(field, g, st, kwargs): kwargs is the z_cnp context set (multi-ESM)."""
-    batch = [x.to(device) for x in batch]
-    ckw = {}
-    if len(batch) == 6:
-        ckw = dict(cnp_field=batch[3], cnp_g=batch[4], cnp_st=batch[5])
-    return batch[0], batch[1], batch[2], ckw
+@torch.no_grad()
+def validate(model, loader, device):
+    """Deterministic: same crops, same flow times and noise, every call."""
+    model.eval()
+    tot, n = 0.0, 0
+    g = torch.Generator(device=device).manual_seed(0)
+    for batch in loader:
+        tot += model.flow_loss(_to_device(batch, device), generator=g).item()
+        n += 1
+    model.train()
+    return tot / max(n, 1)
+
+
+def split_sims(sims, cfg):
+    groups = [s["group"] for s in sims]
+    if cfg.crop.split == "group":
+        if cfg.crop.val_scenarios:
+            missing = set(cfg.crop.val_scenarios) - set(groups)
+            if missing:
+                raise ValueError(f"crop.val_scenarios not in the loaded data: {sorted(missing)}")
+            va = set(cfg.crop.val_scenarios)
+            return ([i for i, g in enumerate(groups) if g not in va],
+                    [i for i, g in enumerate(groups) if g in va])
+        return group_split(len(sims), groups, cfg.crop.val_fraction, cfg.crop.seed)
+    return member_split(groups)
+
+
+def train_from_sims(sims, cfg, run_dir, tr_idx, va_idx, api_scalers=None, verbose=True):
+    """The MISCH-MASCH loop on a list of sims (data.sims_from_members).
+    api_scalers: (tas, pr, u) StandardScalers stored in the model for the
+    inference API. Returns dict(best_path, path, best_val, best_step,
+    stop_reason)."""
+    tc = cfg.train
+    device = torch.device(tc.device if (torch.cuda.is_available() or tc.device == "cpu")
+                          else "cpu")
+    if verbose:
+        print(f"[device] {device}" + (" -- REQUESTED CUDA BUT RUNNING ON CPU"
+                                      if tc.device.startswith("cuda") and device.type != "cuda"
+                                      else ""))
+    n_tas = n_pr = sims[0]["y"].shape[0] // 2
+    # fitted on ALL sims, train and validation, as MISCH-MASCH does
+    normalizer = Normalizer.fit([s["y"] for s in sims], [s["gmt"] for s in sims], n_tas, n_pr,
+                                cfg.crop.pr_transform, per_month=cfg.crop.norm == "monthly")
+    ds_tr = CropDataset(sims, normalizer, cfg, tr_idx, train=True)
+    ds_va = CropDataset(sims, normalizer, cfg, va_idx, train=False) if va_idx else None
+    if verbose:
+        n_eff = sum(sims[i]["y"].shape[1] for i in tr_idx) // cfg.crop.window
+        print(f"[split] {len(tr_idx)} train sims / {len(va_idx)} val sims")
+        print(f"[data] {len(ds_tr)} train crops" + (f" / {len(ds_va)} val crops" if ds_va else ""))
+        print(f"[data] crops overlap heavily; effective independent samples ~= "
+              f"sum(T)/window = {n_eff}")
+    dl_tr = DataLoader(ds_tr, batch_size=tc.batch_size, shuffle=True, drop_last=True,
+                       num_workers=tc.num_workers, collate_fn=collate,
+                       pin_memory=device.type == "cuda",
+                       persistent_workers=tc.num_workers > 0)
+    dl_va = make_val_loader(ds_va, cfg) if ds_va else None
+
+    model = build_model(cfg, n_tas, n_pr)
+    model.set_normalizer(normalizer)
+    if api_scalers is not None:
+        model.set_api_scalers(*api_scalers)
+    model.to(device)
+    if verbose:
+        print(f"[model] {model.net.n_params() / 1e6:.2f} M parameters")
+    ema = EMA(model, tc.ema_decay)
+    opt = torch.optim.AdamW(model.net.parameters(), lr=tc.lr, betas=tuple(tc.betas),
+                            weight_decay=tc.weight_decay)
+    use_amp = tc.amp and device.type == "cuda"
+
+    last_path = os.path.join(run_dir, "last.pt")
+    best_path = os.path.join(run_dir, "best.pt")
+    best_val, best_step, n_since_best, n_skipped = float("inf"), -1, 0, 0
+    step, t0, running, gnorms = 0, time.time(), [], []
+    stop_reason = None
+    model.train()
+    while step < tc.max_steps and stop_reason is None:
+        for batch in dl_tr:
+            if step >= tc.max_steps or stop_reason is not None:
+                break
+            batch = _to_device(batch, device)
+            for gp in opt.param_groups:
+                gp["lr"] = lr_at(step, cfg)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                loss = model.flow_loss(batch)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(model.net.parameters(), tc.grad_clip)
+            if tc.skip_nonfinite_grads and not torch.isfinite(gn):
+                n_skipped += 1
+                opt.zero_grad(set_to_none=True)
+            else:
+                opt.step()
+                ema.update(model)
+                gnorms.append(gn.item())
+            running.append(loss.detach().item())
+            step += 1
+
+            if verbose and step % tc.log_every == 0:
+                dt = time.time() - t0
+                print(f"step {step:>7d}  loss {np.mean(running):.4f}  lr {lr_at(step, cfg):.2e}  "
+                      f"|g| mean {np.mean(gnorms or [0]):.2f} max {np.max(gnorms or [0]):.2f}  "
+                      f"{tc.log_every / dt:.1f} it/s"
+                      + (f"  [{n_skipped} skipped]" if n_skipped else ""), flush=True)
+                running, gnorms, t0 = [], [], time.time()
+
+            if dl_va is not None and step % tc.val_every == 0:
+                vl = validate(model, dl_va, device)
+                improved = vl < best_val - 1e-5
+                if improved:
+                    best_val, best_step, n_since_best = vl, step, 0
+                    if tc.save_best:
+                        save_checkpoint(best_path, model, ema, normalizer, cfg, step,
+                                        extra=dict(val_loss=vl))
+                else:
+                    n_since_best += 1
+                if verbose:
+                    print(f"step {step:>7d}  VAL loss {vl:.4f}   best {best_val:.4f} @ {best_step}"
+                          + ("  *" if improved else f"  ({n_since_best} since best)"), flush=True)
+                if tc.spike_abort_ratio and vl > best_val * tc.spike_abort_ratio:
+                    stop_reason = (f"validation loss {vl:.4f} exceeded {tc.spike_abort_ratio:g}x "
+                                   f"the best ({best_val:.4f} @ step {best_step}) -- training has "
+                                   f"collapsed, aborting")
+                elif tc.early_stop_patience and n_since_best >= tc.early_stop_patience:
+                    stop_reason = (f"no improvement for {n_since_best} validations "
+                                   f"({n_since_best * tc.val_every} steps); best {best_val:.4f} "
+                                   f"@ step {best_step}")
+                t0 = time.time()
+
+            if step % tc.ckpt_every == 0:
+                save_checkpoint(last_path, model, ema, normalizer, cfg, step)
+
+    save_checkpoint(last_path, model, ema, normalizer, cfg, step)
+    have_best = tc.save_best and os.path.exists(best_path)
+    if verbose:
+        if stop_reason:
+            print(f"[stop] {stop_reason}")
+        if n_skipped:
+            print(f"[warn] skipped {n_skipped} step(s) with non-finite gradients")
+        print(f"[done] last -> {last_path}  (step {step})")
+        if have_best:
+            print(f"[done] best -> {best_path}  (step {best_step}, val {best_val:.4f})")
+            if best_step < 0.5 * step:
+                print(f"[note] the best model is from step {best_step} of {step}; consider "
+                      f"train.max_steps ~= {int(best_step * 1.5)}")
+        else:
+            print("[note] no validation set, so no best.pt -- last.pt is all you have")
+    return dict(path=last_path, best_path=best_path if have_best else last_path,
+                best_val=best_val if have_best else None,
+                best_step=best_step if have_best else step, stop_reason=stop_reason)
 
 
 def main():
+    from proto_scales.scales_dit_archive.data import fit_scalers, load_members
+
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--config", default=None, help="YAML file overriding the defaults")
     p.add_argument("--set", dest="overrides", action="append", default=[],
-                   metavar="KEY=VALUE", help="e.g. --set dit.dropout=0.2 (repeatable)")
+                   metavar="KEY=VALUE", help="e.g. --set train.max_steps=50000 (repeatable)")
     a = p.parse_args()
     cfg = load_config(a.config, a.overrides)
-    tc, dc = cfg.train, cfg.dit
+    torch.manual_seed(cfg.crop.seed)
+    np.random.seed(cfg.crop.seed)
 
-    distributed, rank, device = setup_dist()
-    is_main = rank == 0
-    torch.manual_seed(tc.seed)
-    np.random.seed(tc.seed)
+    esms = cfg.data.esm_list()
+    cfg.model.n_esm = len(esms)
+    cfg.finalize()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(cfg.train.out_root, f"scales_dit_{stamp}"
+                           + (f"_{cfg.train.tag}" if cfg.train.tag else ""))
+    os.makedirs(run_dir, exist_ok=True)
+    cfg.save(os.path.join(run_dir, "config.yaml"))
+    print(f"[run] {run_dir}")
 
-    # ---- run directory -----------------------------------------------------
-    run_dir = run_dir_for(cfg) if is_main else None
-    if distributed:
-        box = [run_dir]
-        dist.broadcast_object_list(box, src=0)
-        run_dir = box[0]
-    if is_main:
-        os.makedirs(run_dir, exist_ok=True)
-        cfg.save(os.path.join(run_dir, "config.yaml"))
-        print(f"[run] {run_dir}")
-
-    # ---- data --------------------------------------------------------------
     members, regions = load_members(cfg.data)
-    train_m, val_m = split_members(members)
-    tas_sc, pr_sc, u_sc = fit_scalers(train_m)
-    tr_items, va_items = prepare(train_m, tas_sc, pr_sc), prepare(val_m, tas_sc, pr_sc)
+    sims = sims_from_members(members, {e: i for i, e in enumerate(esms)})
+    short = [s["name"] for s in sims if s["y"].shape[1] < cfg.crop.window]
+    if short:
+        print(f"[data] {len(short)} trajectories shorter than a window ({cfg.crop.window} "
+              f"months) skipped")
+    sims = [s for s in sims if s["y"].shape[1] >= cfg.crop.window]
+    if sims[0]["y"].shape[0] != 2 * len(regions):
+        raise RuntimeError("channels != 2 x regions")
+    tr_idx, va_idx = split_sims(sims, cfg)
+    # our StandardScalers (training sims), for the inference API
     R = len(regions)
-    if is_main:
-        with open(os.path.join(run_dir, "train_scenarios.txt"), "w") as f:
-            f.write("\n".join(members))
-        with open(os.path.join(run_dir, "regions.txt"), "w") as f:
-            f.write("\n".join(regions))
-        tas_sc.save(os.path.join(run_dir, "y_scaler.out"))
-        pr_sc.save(os.path.join(run_dir, "pr_scaler.out"))
-        u_sc.save(os.path.join(run_dir, "u_scaler.out"))
-        for esm in cfg.data.esm_list():
-            print(f"[data] {cfg.data.data_path(esm)} | {R} regions | " + ", ".join(
-                f"{s.split('/')[-1]} {len(train_m[s])}+{len(val_m.get(s, []))}" for s in members
-                if members[s][0]["esm"] == esm) + " (train + held-out members)")
-
-    # ---- z_cnp context sets (multi-ESM) -------------------------------------
-    multi = cfg.cnp.z_dim > 0
-    sampler = CNPContextSampler(tr_items, cfg.cnp.context_len, seed=tc.seed + rank) if multi else None
-    if is_main:
-        n_esm = len(cfg.data.esm_list())
-        if n_esm > 1 and not multi:
-            print(f"[warn] {n_esm} ESMs without z_cnp (cnp.z_dim 0): one model for all, "
-                  "nothing tells the ESMs apart")
-        if multi:
-            print(f"[cnp] z_cnp {cfg.cnp.z_dim} per seed x {cfg.encoder.seeds} seeds | context "
-                  f"set {cfg.cnp.context_len} months of another trajectory of the same ESM | "
-                  f"KL weight {cfg.cnp.kl_weight} (stage 1)")
-
-    # ---- stage 1: GSAT encoder ---------------------------------------------
-    encoder = stage1(cfg, tr_items, va_items, 2 * R, run_dir, device, is_main, distributed,
-                     sampler)
-    if multi and is_main and len(cfg.data.esm_list()) > 1:
-        sep, _ = z_separation(encoder, tr_items, sampler, device=device)
-        print("[cnp] z_cnp between/within-ESM std per seed (>1: ESMs separated): "
-              + ", ".join(f"{v:.2f}" for v in sep.values()))
-
-    # ---- stage 2: DiT ------------------------------------------------------
-    train_ds = WindowDataset(tr_items, dc.context_len, tc.horizon, tc.stride, cnp_sampler=sampler)
-    val_ds = (WindowDataset(va_items, dc.context_len, tc.horizon, tc.stride * 5,
-                            cnp_sampler=sampler, fixed_context=True) if va_items else None)
-    if len(train_ds) == 0:
-        raise SystemExit(f"no training windows: every trajectory is shorter than "
-                         f"{dc.context_len + tc.horizon} months")
-    g = torch.Generator().manual_seed(tc.seed + rank)
-    if tc.scenario_balance:
-        n_draw = min(len(train_ds), tc.samples_per_epoch or len(train_ds))
-        wsampler = WeightedRandomSampler(torch.as_tensor(train_ds.weights), n_draw,
-                                         replacement=True, generator=g)
-        train_dl = DataLoader(train_ds, batch_size=tc.batch_size, sampler=wsampler, drop_last=True)
-    else:
-        if tc.samples_per_epoch:
-            raise ValueError("train.samples_per_epoch needs train.scenario_balance")
-        train_dl = DataLoader(train_ds, batch_size=tc.batch_size, shuffle=True,
-                              drop_last=True, generator=g)
-    # validation batches never mix ESMs, so the loss can be reported per ESM
-    val_batches = val_ds.esm_batches(tc.batch_size) if val_ds and len(val_ds) else []
-    val_dl = (DataLoader(val_ds, batch_sampler=[b for _, b in val_batches])
-              if val_batches else None)
-    val_esm = [e for e, _ in val_batches]
-    multi_val = len(set(val_esm)) > 1
-
-    raw = build_model(cfg, R, encoder).to(device)
-    raw.set_u_scaler(u_sc)
-    raw.set_climate_stats([t["g"] for t in tr_items])
-    stats = raw.set_residual_scale(tr_items, sampler=sampler)
-    if is_main and stats is not None:
-        mean, sd = (x.cpu().numpy() for x in stats)
-        print(f"[model] residual scaled per channel and calendar month: std (normalised "
-              f"units) tas median {np.median(sd[:, :R]):.3f} [{sd[:, :R].min():.3f}, "
-              f"{sd[:, :R].max():.3f}], pr median {np.median(sd[:, R:]):.3f}; mean |residual| "
-              f"median {np.median(np.abs(mean)):.3f} (should be ~0 with a monthly baseline)")
-    if tc.weights:
-        sd = torch.load(tc.weights, map_location="cpu")
-        if isinstance(sd, dict) and "ema" in sd:          # an epoch checkpoint
-            sd = sd["ema"]
-        raw.load_state_dict(sd)
-        if is_main:
-            print(f"[model] warm start from {tc.weights}")
-    n_blocks = raw.n_blocks(tc.horizon)
-    bps = max(1, min(tc.blocks_per_step, n_blocks))
-    if is_main:
-        n_par = sum(p.numel() for p in raw.parameters())
-        n_tr = sum(p.numel() for p in raw.parameters() if p.requires_grad)
-        print(f"[data] train windows {len(train_ds)} ({len(train_dl)} steps per epoch) | val windows "
-              f"{len(val_ds) if val_ds else 0} | window {dc.context_len + tc.horizon} months, "
-              f"stride {tc.stride} | sampling "
-              f"{'scenario-balanced' if tc.scenario_balance else 'uniform over windows'}")
-        if train_ds.too_short:
-            print(f"[data] {len(train_ds.too_short)} trajectories shorter than a window: "
-                  f"{sorted({n.split(':')[0] for n in train_ds.too_short})}")
-        print(f"[model] encoder {'frozen' if cfg.encoder.freeze else 'fine-tuned'} | DiT "
-              f"{'residual around the baseline' if dc.residual else 'full field'} | "
-              f"conditioning {dc.cond} + field memory + month | hidden {dc.hidden}, depth "
-              f"{dc.depth}, heads {dc.heads}, dropout {dc.dropout}, ctx_offset_std "
-              f"{dc.ctx_offset_std} | {n_blocks} blocks per window, {bps} per step")
-        cl = raw.context_lengths
-        print(f"[model] baseline {'per calendar month' if cfg.encoder.monthly else 'annual'} | "
-              f"training context {cl[0] // 12}-{cl[-1] // 12} yr ({len(cl)} lengths), none "
-              f"with p {dc.p_no_context}; validation and sampling {dc.context_len // 12} yr")
-        cc = cfg.climate
-        print(f"[model] climate encoder (end to end, global adaLN): " + (
-            f"hidden {cc.hidden}, {cc.layers} layers, {cc.heads} heads, pool {cc.pool}, "
-            f"{sum(p.numel() for p in raw.climate.parameters()):,} params"
-            if raw.climate is not None else "off")
-            + f" | QK-norm: encoder {cfg.encoder.qk_norm}, DiT {dc.qk_norm}")
-        print(f"[model] params {n_par:,} | trainable {n_tr:,} | DiT "
-              f"{sum(p.numel() for p in raw.dit.parameters()):,}")
-
-    # find_unused_parameters: some parameters get no gradient in some steps
-    # (the field memory when a step draws no context, p_no_context; the
-    # encoder's baseline head with finetune_weight 0), which DDP otherwise
-    # rejects at the next step
-    model = DDP(raw, find_unused_parameters=True,
-                **({"device_ids": [rank], "output_device": rank}
-                   if device.type == "cuda" else {})) if distributed else raw
-    ema = ModelEMA(raw, decay=tc.ema_decay)
-    params = [p for p in raw.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=tc.lr, weight_decay=tc.weight_decay)
-    total = max(1, tc.epochs * len(train_dl))
-
-    def lr_at(step):
-        if step < tc.warmup_steps:
-            return step / max(1, tc.warmup_steps)
-        prog = (step - tc.warmup_steps) / max(1, total - tc.warmup_steps)
-        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
-    rng = np.random.default_rng(tc.seed + rank)
-    val_blocks = sorted({0, n_blocks - 1})
-    best, best_state, step, n_skip = float("inf"), None, 0, 0
-    best_epoch = 0
-
-    for epoch in range(1, tc.epochs + 1):
-        model.train()
-        losses = []
-        for batch in train_dl:
-            field, gg, st, ckw = unpack(batch, device)
-            blocks = rng.choice(n_blocks, size=bps, replace=False).tolist()
-            loss, parts = model(field, gg, st, block_idx=blocks, return_parts=True, **ckw)
-            opt.zero_grad(set_to_none=True)
-            if not torch.isfinite(loss):
-                n_skip += 1
-                step += 1
-                continue
-            loss.backward()
-            gn = nn.utils.clip_grad_norm_(params, tc.grad_clip)
-            if not torch.isfinite(gn):
-                n_skip += 1
-                opt.zero_grad(set_to_none=True)
-                step += 1
-                continue
-            opt.step()
-            sched.step()
-            ema.update(raw)
-            losses.append(loss.item())
-            step += 1
-            if is_main and tc.log_every and step % tc.log_every == 0:
-                extra = "".join(f" | {k} {float(v):.4f}" for k, v in parts.items()
-                                if not k.startswith("flow_blk"))
-                print(f"step {step} | loss {np.mean(losses[-tc.log_every:]):.4f}{extra} | "
-                      f"lr {sched.get_last_lr()[0]:.2e}", flush=True)
-        if not losses:
-            raise RuntimeError(f"epoch {epoch}: every step was non-finite; lower train.lr")
-
-        # validation on the EMA weights, first and last block, stratified t
-        va, per = float("nan"), {}
-        if val_dl is not None:
-            shadow = ema.shadow
-            shadow.eval()
-            vals, per = [], {f"flow_blk{b}": [] for b in val_blocks}
-            per["no_ctx"] = []
-            by_esm = {}
-            with torch.no_grad():
-                for bi, batch in enumerate(val_dl):
-                    field, gg, st, ckw = unpack(batch, device)
-                    t = torch.linspace(0.0, 1.0, field.shape[0], device=device)
-                    v, pp = shadow.loss(field, gg, st, block_idx=val_blocks, t=t,
-                                        return_parts=True, **ckw)
-                    vals.append(v.item())
-                    if multi_val:
-                        by_esm.setdefault(val_esm[bi], []).append((v.item(), field.shape[0]))
-                    for b in val_blocks:
-                        per[f"flow_blk{b}"].append(float(pp[f"flow_blk{b}"]))
-                    if dc.p_no_context > 0:
-                        # first block generated from the baseline alone (not used for selection)
-                        per["no_ctx"].append(float(shadow.loss(field, gg, st, block_idx=[0], t=t,
-                                                               n_ctx=0, **ckw)))
-            va = float(np.mean(vals))
-        if is_main:
-            blk = "".join(f" | {k} {np.mean(v):.4f}" for k, v in per.items() if v)
-            print(f"epoch {epoch:03d} | train {np.mean(losses):.4f} | val {va:.4f}{blk}"
-                  f"{f' | skipped {n_skip}' if n_skip else ''}", flush=True)
-            if by_esm:
-                # window-weighted mean per ESM (the overall val above weights
-                # ESMs by their number of held-out windows)
-                print(f"          val per ESM | " + " | ".join(
-                    f"{e} {sum(l * n for l, n in v) / sum(n for _, n in v):.4f} "
-                    f"({sum(n for _, n in v)} windows)" for e, v in sorted(by_esm.items())),
-                    flush=True)
-        if val_dl is None or va < best - 1e-5:
-            best = va if val_dl is not None else best
-            best_state = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}
-            best_epoch = epoch
-        if is_main and epoch % tc.ckpt_every == 0:
-            os.makedirs(os.path.join(run_dir, "checkpoints"), exist_ok=True)
-            torch.save({"model": raw.state_dict(), "ema": ema.state_dict()},
-                       os.path.join(run_dir, "checkpoints", f"scales_dit_epoch{epoch:04d}.pt"))
-        # early stopping on the EMA validation loss; rank 0 decides (the
-        # validation noise differs between ranks) so every rank stops together
-        stop = bool(tc.patience and val_dl is not None and epoch >= tc.min_epochs
-                    and epoch - best_epoch >= tc.patience)
-        if distributed:
-            flag = torch.tensor([int(stop)], device=device)
-            dist.broadcast(flag, src=0)
-            stop = bool(flag.item())
-        if stop:
-            if is_main:
-                print(f"[early stop] epoch {epoch}: no val improvement for {epoch - best_epoch} "
-                      f"epochs (best {best:.4f} at epoch {best_epoch})", flush=True)
-            break
-
-    if is_main:
-        torch.save(best_state, os.path.join(run_dir, "model_out"))
-        print(f"[done] best val {best:.4f} (epoch {best_epoch}) | saved {run_dir}/model_out")
-    if distributed:
-        dist.destroy_process_group()
+    tr_members = {"train": [dict(tas=sims[i]["y"][:R].T, pr=sims[i]["y"][R:].T,
+                                 u=sims[i]["u"]) for i in tr_idx]}
+    tas_sc, pr_sc, u_sc = fit_scalers(tr_members)
+    for name, sc in (("y_scaler.out", tas_sc), ("pr_scaler.out", pr_sc), ("u_scaler.out", u_sc)):
+        sc.save(os.path.join(run_dir, name))
+    with open(os.path.join(run_dir, "regions.txt"), "w") as f:
+        f.write("\n".join(regions))
+    with open(os.path.join(run_dir, "train_scenarios.txt"), "w") as f:
+        f.write("\n".join(members))
+    with open(os.path.join(run_dir, "split.txt"), "w") as f:
+        f.write("\n".join([f"train {sims[i]['name']}" for i in tr_idx]
+                          + [f"val {sims[i]['name']}" for i in va_idx]))
+    print(cfg.summary())
+    val_groups = sorted({sims[i]["group"] for i in va_idx})
+    print(f"[data] {len(sims)} trajectories, {len(regions)} regions; validation: "
+          f"{', '.join(val_groups) if cfg.crop.split == 'group' else 'last member per scenario'}")
+    train_from_sims(sims, cfg, run_dir, tr_idx, va_idx, (tas_sc, pr_sc, u_sc))
 
 
 if __name__ == "__main__":

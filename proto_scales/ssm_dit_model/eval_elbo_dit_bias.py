@@ -75,7 +75,7 @@ import torch
 
 from proto_scales.ssm_dit_model.annual_elbo_dit import load_elbo_dit_annual
 from proto_scales.scales_dit.model import load_scales_dit_annual
-from proto_scales.scales_original_dit.model import load_scales_original_dit_annual
+from proto_scales.scales_dit_archive.model import load_scales_dit_annual as load_scales_dit_archive_annual
 from proto_scales.ssm_dit_model.annual_ssm import to_annual
 from proto_scales.ssm_dit_model.ens_mean_bias import ensemble_mean_bias
 from proto_scales.ssm_dit_model.eval_jepa_rollout import MODEL_PATHS, load_trajectories
@@ -145,7 +145,7 @@ def main():
     p.add_argument("--run_dir", required=True)
     p.add_argument("--checkpoint", default=None,
                    help="None/'latest' = highest epoch checkpoint, 'model_out', or an epoch number; "
-                        "scales_original_dit: None/'best' = best.pt, 'latest'/'last' = last.pt")
+                        "scales_dit: None/'best' = best.pt, 'latest'/'last' = last.pt")
     p.add_argument("--raw_weights", action="store_true",
                    help="use the raw (non-EMA) weights of an epoch checkpoint")
     p.add_argument("--cluster", default="IIASA", choices=list(MODEL_PATHS))
@@ -188,16 +188,16 @@ def main():
     trajs = trajs[:args.max_trajs]
     R = trajs[0]["tas"].shape[1]
 
-    # a scales_dit run (GSAT Transformer baseline, no SSM) has the same API
+    # a scales_dit_archive run (GSAT Transformer baseline, no SSM) has the same API
     is_scales_dit = os.path.exists(os.path.join(args.run_dir, "config.yaml"))
-    # a scales_original_dit run (MISCH-MASCH network, flow matching): config.yaml
+    # a scales_dit run (MISCH-MASCH network, flow matching): config.yaml
     # with a "crop" section and best.pt / last.pt; no forced-response output
     is_original = is_scales_dit and any(
         os.path.exists(os.path.join(args.run_dir, f)) for f in ("best.pt", "last.pt"))
     if is_original:
-        loader = load_scales_original_dit_annual
+        loader = load_scales_dit_annual
     else:
-        loader = load_scales_dit_annual if is_scales_dit else load_elbo_dit_annual
+        loader = load_scales_dit_archive_annual if is_scales_dit else load_elbo_dit_annual
     model, tas_sc, pr_sc, u_sc = loader(
         args.run_dir, R, u_dim=1, device=args.device,
         ema=not args.raw_weights, checkpoint=ckpt)
@@ -223,7 +223,7 @@ def main():
         enc_yr = getattr(model, "enc_context_len", n_ctx) // MONTHS
         enc_desc = (f"encoder context {enc_yr} yr | enc_window_years "
                     f"{int(ssm.enc_window_years)}")
-    kind = "scales_original_dit" if is_original else ("scales_dit" if is_scales_dit else "SSM+DiT")
+    kind = "scales_dit" if is_original else ("scales_dit_archive" if is_scales_dit else "SSM+DiT")
     print(f"[model] {kind} | DiT context {ctx_yr} yr | "
           f"{enc_desc} | block {block_yr} yr | device {dev} | "
           f"flow steps {args.n_steps or model.n_flow_steps}"

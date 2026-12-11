@@ -323,7 +323,7 @@ def pretrain(ec, train, val, n_channels, device="cpu", verbose=True, cc=None, sa
     (reparameterised), loss MSE + cc.kl_weight * KL; validation with fixed
     contexts and z = mu. Returns a GSATEncoder in eval mode.
     """
-    from proto_scales.scales_dit.data import annual, scenario_weights
+    from proto_scales.scales_dit_archive.data import annual, scenario_weights
 
     enc = GSATEncoder.from_config(ec, n_channels, cc)
     use_z = enc.z_dim > 0
