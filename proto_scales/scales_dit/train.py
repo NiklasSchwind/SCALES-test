@@ -272,6 +272,7 @@ def main():
     rng = np.random.default_rng(tc.seed + rank)
     val_blocks = sorted({0, n_blocks - 1})
     best, best_state, step, n_skip = float("inf"), None, 0, 0
+    best_epoch = 0
 
     for epoch in range(1, tc.epochs + 1):
         model.train()
@@ -343,14 +344,28 @@ def main():
         if val_dl is None or va < best - 1e-5:
             best = va if val_dl is not None else best
             best_state = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}
+            best_epoch = epoch
         if is_main and epoch % tc.ckpt_every == 0:
             os.makedirs(os.path.join(run_dir, "checkpoints"), exist_ok=True)
             torch.save({"model": raw.state_dict(), "ema": ema.state_dict()},
                        os.path.join(run_dir, "checkpoints", f"scales_dit_epoch{epoch:04d}.pt"))
+        # early stopping on the EMA validation loss; rank 0 decides (the
+        # validation noise differs between ranks) so every rank stops together
+        stop = bool(tc.patience and val_dl is not None and epoch >= tc.min_epochs
+                    and epoch - best_epoch >= tc.patience)
+        if distributed:
+            flag = torch.tensor([int(stop)], device=device)
+            dist.broadcast(flag, src=0)
+            stop = bool(flag.item())
+        if stop:
+            if is_main:
+                print(f"[early stop] epoch {epoch}: no val improvement for {epoch - best_epoch} "
+                      f"epochs (best {best:.4f} at epoch {best_epoch})", flush=True)
+            break
 
     if is_main:
         torch.save(best_state, os.path.join(run_dir, "model_out"))
-        print(f"[done] best val {best:.4f} | saved {run_dir}/model_out")
+        print(f"[done] best val {best:.4f} (epoch {best_epoch}) | saved {run_dir}/model_out")
     if distributed:
         dist.destroy_process_group()
 

@@ -32,7 +32,7 @@ climate  end-to-end GSAT representation (2026-12-10): a small causal
          still sets the level, the climate vector removes the forced-mean
          bottleneck between GSAT and the DiT.
 train    400 epochs, batch 8, lr 1e-4, weight decay 1e-4, 500 warm-up steps,
-         EMA 0.999, stride 7.
+         EMA 0.999, stride 7; early stopping off (`patience`).
 cnp      off (z_dim 0): a single ESM. For several ESMs (data.esms), z_cnp
          (dim z_dim per encoder seed) is inferred from a context set of the
          ESM's own months and conditions the GSAT encoder (input and FiLM)
@@ -209,6 +209,12 @@ class TrainConfig:
     # cap an epoch at this many windows (None = every window at the stride):
     # with several ESMs the window count, and so the epoch, grows a lot
     samples_per_epoch: Optional[int] = None
+    # early stopping (stage 2): stop after `patience` epochs without a better
+    # EMA validation loss, not before `min_epochs`; None = run all epochs.
+    # model_out is the best epoch's EMA either way. The cosine LR schedule
+    # still spans `epochs`, so a stopped run never reaches the lowest LR.
+    patience: Optional[int] = None
+    min_epochs: int = 0
     out_root: str = "outputs_scales_dit"
     tag: str = ""
     weights: Optional[str] = None             # warm start of the whole model
