@@ -33,6 +33,7 @@ crop:
   split: group
   val_fraction: 0.15
   seed: 0
+  val_scenarios: []
   inference_stride: null
 model:
   d_model: 192

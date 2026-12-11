@@ -58,6 +58,10 @@ class CropConfig:
     split: str = "group"
     val_fraction: float = 0.15
     seed: int = 0
+    #: "group" split only: if set, exactly these scenarios are the validation
+    #: set (val_fraction and seed are then ignored). Pins validation when the
+    #: training scenarios change, e.g. data.rm_scenarios=[abrupt-4xco2].
+    val_scenarios: List[str] = field(default_factory=list)
     #: inference: months between window starts; None = window // 2 (their
     #: run script), i.e. an overlap (context) of window - stride
     inference_stride: Optional[int] = None

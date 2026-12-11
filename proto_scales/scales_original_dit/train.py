@@ -108,6 +108,13 @@ def validate(model, loader, device):
 def split_sims(sims, cfg):
     groups = [s["group"] for s in sims]
     if cfg.crop.split == "group":
+        if cfg.crop.val_scenarios:
+            missing = set(cfg.crop.val_scenarios) - set(groups)
+            if missing:
+                raise ValueError(f"crop.val_scenarios not in the loaded data: {sorted(missing)}")
+            va = set(cfg.crop.val_scenarios)
+            return ([i for i, g in enumerate(groups) if g not in va],
+                    [i for i, g in enumerate(groups) if g in va])
         return group_split(len(sims), groups, cfg.crop.val_fraction, cfg.crop.seed)
     return member_split(groups)
 
