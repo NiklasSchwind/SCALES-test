@@ -79,7 +79,7 @@ climate:
   clock:
   - cum
   qk_norm: true
-  pool: mean
+  pool: last
 cnp:
   z_dim: 0
   context_len: 600

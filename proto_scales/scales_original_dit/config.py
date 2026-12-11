@@ -138,6 +138,13 @@ class ModelConfig:
     #: "last" (MISCH-MASCH): at the window's end year; "mean": averaged over
     #: the window's months (as scales_dit's climate.pool=mean)
     gmt_pool: str = "last"
+    #: cumulative-GMT path feature: "sum" (MISCH-MASCH: sum/100 of the
+    #: normalised path, which also carries a clock), "leaky" (bounded,
+    #: clock-free leaky integrator with e-folding time cum_tau years), "none"
+    cum_feature: str = "sum"
+    cum_tau: float = 1000.0
+    #: running mean since the start as a path feature (MISCH-MASCH: on)
+    mean_feature: bool = True
     cond_dim: int = 512
     #: number of ESMs; set by train.py from data.esms (1 = one ESM)
     n_esm: int = 1
@@ -191,6 +198,10 @@ class Config:
         m, c, t = self.model, self.crop, self.train
         if c.window > m.max_window:
             raise ValueError(f"crop.window ({c.window}) exceeds model.max_window ({m.max_window})")
+        if m.cum_feature not in ("sum", "leaky", "none"):
+            raise ValueError(f"model.cum_feature must be sum, leaky or none, got {m.cum_feature!r}")
+        if m.cum_tau <= 0:
+            raise ValueError("model.cum_tau must be > 0")
         if m.gmt_pool not in ("last", "mean"):
             raise ValueError(f"model.gmt_pool must be 'last' or 'mean', got {m.gmt_pool!r}")
         if m.d_model % m.n_heads:
@@ -243,7 +254,9 @@ class Config:
             f"qk_norm={m.qk_norm} dropout={m.dropout:g}",
             f"  gmt encoder : d_model={m.gmt_d_model} depth={m.gmt_depth} heads={m.gmt_heads} "
             f"elapsed_time={m.use_elapsed_time_feature}, gmt_positional={m.gmt_positional}, "
-            f"gmt_pool={m.gmt_pool}",
+            f"gmt_pool={m.gmt_pool}, cum={m.cum_feature}"
+            + (f" (tau {m.cum_tau:g} yr)" if m.cum_feature == "leaky" else "")
+            + f", mean_feature={m.mean_feature}",
             f"  flow        : rectified flow, {self.flow.sample_steps} Euler steps",
             f"  training    : {t.max_steps} steps, batch {t.batch_size}, lr {t.lr:g}, "
             f"wd={t.weight_decay:g}, amp={t.amp}",

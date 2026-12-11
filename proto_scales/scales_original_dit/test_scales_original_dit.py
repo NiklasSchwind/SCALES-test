@@ -172,11 +172,11 @@ def test_splits():
     assert len({groups[i] for i in va}) == 1 and not {groups[i] for i in va} & {groups[i] for i in tr}
 
 
-@pytest.mark.parametrize("pool", ["last", "mean"])
-def test_train_save_load_sample(tmp_path, pool):
+@pytest.mark.parametrize("pool,cum", [("last", "sum"), ("mean", "sum"), ("last", "leaky")])
+def test_train_save_load_sample(tmp_path, pool, cum):
     from proto_scales.scales_original_dit.train import train_from_sims
     cfg = small_cfg()
-    cfg.model.gmt_pool = pool
+    cfg.model.gmt_pool, cfg.model.cum_feature = pool, cum
     ss = sims(Y=12)
     tr, va = member_split([s["group"] for s in ss])
     _, _, scs = fitted_model(cfg, ss)
@@ -280,3 +280,29 @@ def test_gmt_pool_mean():
         a = enc_last(G, torch.tensor([3, 1]), feats)
         b = enc_last(G, torch.tensor([3, 1]), feats, ws, wl)
         torch.testing.assert_close(a, b)
+
+
+def test_leaky_cum_feature():
+    """cum_feature=leaky: equilibrium-started EMA, scaled by tau/100; bounded
+    and ~ sum/100 early; feature counts follow the switches."""
+    from proto_scales.scales_original_dit.data import (gmt_path_features, leaky_integral,
+                                                       n_gmt_features)
+    tau = 50.0
+    g = np.r_[np.zeros(5), np.linspace(0, 2, 80), np.full(400, 2.0)]
+    s, a = g[0], 1 - np.exp(-1 / tau)
+    for x in g:
+        s = s + a * (x - s)
+    assert abs(leaky_integral(g, tau) - s) < 1e-10
+    assert abs(leaky_integral(np.full(30, 1.3), tau) - 1.3) < 1e-10        # equilibrium
+    f = lambda e, c: gmt_path_features(g, e, False, cum=c, cum_tau=tau, mean=False)
+    assert f(400, "leaky")[4] < tau / 100 * 2.0 + 1e-6                     # bounded
+    assert f(400, "sum")[4] > 5.0                                          # unbounded
+    t = 1000.0
+    early = gmt_path_features(g, 20, False, cum="leaky", cum_tau=t)[5]
+    assert abs(early - g[:21].sum() / 100) < 0.01 * g[:21].sum() / 100 + 1e-6
+    cfg = small_cfg()
+    for cum, mean, n in (("sum", True, 8), ("leaky", True, 8), ("none", True, 7),
+                         ("leaky", False, 7), ("none", False, 6)):
+        cfg.model.cum_feature, cfg.model.mean_feature = cum, mean
+        assert n_gmt_features(cfg.model) == n
+        assert gmt_path_features(g, 50, False, cum=cum, mean=mean).shape == (n,)

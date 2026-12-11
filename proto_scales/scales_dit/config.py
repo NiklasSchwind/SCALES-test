@@ -26,8 +26,8 @@ dit      full field (`residual: false`, 2026-12-10): the baseline is only
          4.0 / 256), dropout 0.1, QK normalisation.
 climate  end-to-end GSAT representation (2026-12-10): a small causal
          Transformer (hidden 32, 2 layers, 2 heads, QK-norm) over the GSAT
-         summary features plus accumulated warming (`clock: [cum]`), trained by the DiT's flow loss; its states pooled
-         over each DiT window condition every DiT block through adaLN
+         summary features plus accumulated warming (`clock: [cum]`), trained by the DiT's flow loss; its state at
+         each DiT window's last year (`pool: last`) conditions every DiT block through adaLN
          (added to the diffusion-time embedding). The baseline is kept: it
          still sets the level, the climate vector removes the forced-mean
          bottleneck between GSAT and the DiT.
@@ -152,10 +152,10 @@ class DiTConfig:
 class ClimateConfig:
     """
     End-to-end GSAT representation (`gsat_encoder.ClimateEncoder`), trained
-    with the DiT in stage 2. Per DiT window its per-year states are averaged
-    over the window's months (`pool: mean`) or taken at the window's last
-    year (`pool: last`, the causal summary of the path up to the window's
-    end), projected by an MLP to the DiT width and added to the
+    with the DiT in stage 2. Per DiT window its state at the window's last
+    year (`pool: last`, default: the causal summary of the path up to the
+    window's end) or its per-year states averaged over the window's months
+    (`pool: mean`, the default before 2026-12-11), projected by an MLP to the DiT width and added to the
     diffusion-time embedding: global adaLN conditioning of every block.
     """
     enabled: bool = True
@@ -168,7 +168,7 @@ class ClimateConfig:
     # annual GSAT since the trajectory start / 100), the slow-reservoir signal
     clock: List[str] = field(default_factory=lambda: ["cum"])
     qk_norm: bool = True
-    pool: str = "mean"                        # "mean" | "last"
+    pool: str = "last"                        # "last" | "mean" (runs before 2026-12-11: mean)
 
 
 @dataclass
@@ -307,6 +307,7 @@ LEGACY_VALUES = {
     ("encoder", "qk_norm"): False,            # nn.TransformerEncoder, no QK-norm
     ("dit", "qk_norm"): False,
     ("climate", "enabled"): False,            # no end-to-end GSAT representation
+    ("climate", "pool"): "mean",              # window mean of the climate states
 }
 
 

@@ -43,9 +43,18 @@ def signed_cube(x):
     return np.sign(x) * np.abs(x) ** 3.0
 
 
-def gmt_path_features(gmt_annual_norm, end_idx, use_elapsed=True):
+def gmt_path_features(gmt_annual_norm, end_idx, use_elapsed=True, cum="sum",
+                      cum_tau=1000.0, mean=True):
     """Causal summaries of the (normalised) GMT path up to and including year
-    `end_idx` (MISCH-MASCH, unchanged)."""
+    `end_idx` (MISCH-MASCH, with options):
+    cum   "sum" (MISCH-MASCH): sum / 100 of the normalised path. Since the path
+          is normalised, this equals (cumulative GMT in K - gmt_mu * years) /
+          (100 gmt_sd), so it also carries a clock (-gmt_mu * years).
+          "leaky": bounded, clock-free (tau / 100) * EMA_tau of the path, an
+          equilibrium-started leaky integrator with e-folding time cum_tau
+          years (as the SSM's warming integrators); about sum / 100 for
+          t << tau, saturating at (tau / 100) * level. "none": dropped.
+    mean  running mean since the start (MISCH-MASCH: in; scales_dit: not)."""
     g = gmt_annual_norm[: end_idx + 1]
     cur = g[-1]
     feats = [
@@ -53,8 +62,16 @@ def gmt_path_features(gmt_annual_norm, end_idx, use_elapsed=True):
         g[-10:].mean(),                       # 10-yr mean
         cur - g[max(0, end_idx - 9)],         # 10-yr trend
         cur - g[max(0, end_idx - 49)],        # 50-yr trend
-        g.mean(),                             # running mean since start
-        g.sum() / 100.0,                      # cumulative GMT (heat-uptake proxy)
+    ]
+    if mean:
+        feats.append(g.mean())                # running mean since start
+    if cum == "sum":
+        feats.append(g.sum() / 100.0)         # cumulative GMT (heat-uptake proxy)
+    elif cum == "leaky":
+        feats.append(cum_tau / 100.0 * leaky_integral(g, cum_tau))
+    elif cum != "none":
+        raise ValueError(f"unknown cum feature {cum!r}")
+    feats += [
         g.max(),                              # peak so far
         cur - g.max(),                        # overshoot depth (<= 0)
     ]
@@ -63,26 +80,46 @@ def gmt_path_features(gmt_annual_norm, end_idx, use_elapsed=True):
     return np.asarray(feats, dtype=np.float32)
 
 
-def window_path_features(gmt_annual_norm, start, n, use_elapsed=True):
+def leaky_integral(g, tau):
+    """Last value of the equilibrium-started EMA s_t = s_{t-1} + a (g_t - s_{t-1}),
+    s_{-1} = g_0, a = 1 - exp(-1/tau)."""
+    g = np.asarray(g, dtype=np.float64)
+    a = 1.0 - np.exp(-1.0 / tau)
+    T = len(g) - 1
+    w = a * (1.0 - a) ** (T - np.arange(T + 1))
+    return float((1.0 - a) ** (T + 1) * g[0] + (w * g).sum())
+
+
+def feature_kw(model_cfg):
+    """gmt_path_features options from the model config (old runs: MISCH-MASCH)."""
+    return dict(use_elapsed=model_cfg.use_elapsed_time_feature,
+                cum=getattr(model_cfg, "cum_feature", "sum"),
+                cum_tau=getattr(model_cfg, "cum_tau", 1000.0),
+                mean=getattr(model_cfg, "mean_feature", True))
+
+
+def window_path_features(gmt_annual_norm, start, n, **kw):
     """Path features averaged over the n months starting at trajectory month
     `start` (each year weighted by its months in the window): the "mean"
     window summary (model.gmt_pool=mean), as scales_dit's climate.pool=mean."""
     yrs = np.minimum((start + np.arange(n)) // 12, len(gmt_annual_norm) - 1)
     uy, cnt = np.unique(yrs, return_counts=True)
-    f = np.stack([gmt_path_features(gmt_annual_norm, int(y), use_elapsed) for y in uy])
+    f = np.stack([gmt_path_features(gmt_annual_norm, int(y), **kw) for y in uy])
     return (f * cnt[:, None]).sum(0) / cnt.sum()
 
 
 def window_features(gmt_annual_norm, start, n, end_year, model_cfg):
     """The path features of one window for model.gmt_pool."""
-    use = model_cfg.use_elapsed_time_feature
+    kw = feature_kw(model_cfg)
     if getattr(model_cfg, "gmt_pool", "last") == "mean":
-        return window_path_features(gmt_annual_norm, start, n, use).astype(np.float32)
-    return gmt_path_features(gmt_annual_norm, end_year, use)
+        return window_path_features(gmt_annual_norm, start, n, **kw).astype(np.float32)
+    return gmt_path_features(gmt_annual_norm, end_year, **kw)
 
 
 def n_gmt_features(model_cfg):
-    return N_GMT_FEATURES_BASE + int(model_cfg.use_elapsed_time_feature)
+    kw = feature_kw(model_cfg)
+    return (N_GMT_FEATURES_BASE + int(kw["use_elapsed"]) - int(not kw["mean"])
+            - int(kw["cum"] == "none"))
 
 
 # ─────────────────────────────── normaliser ──────────────────────────────────
