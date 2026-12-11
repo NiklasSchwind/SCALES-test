@@ -50,6 +50,7 @@ model:
   gmt_max_years: 2048
   use_elapsed_time_feature: false
   gmt_positional: false
+  gmt_pool: last
   cond_dim: 512
   n_esm: 1
 flow:

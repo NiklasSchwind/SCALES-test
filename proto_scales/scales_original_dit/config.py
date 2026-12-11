@@ -134,6 +134,10 @@ class ModelConfig:
     #: on; ours: off). With both off the model gets no explicit clock: the
     #: encoder is a causal Transformer over the GMT values only
     gmt_positional: bool = False
+    #: how the GMT encoder state and the path features summarise a window:
+    #: "last" (MISCH-MASCH): at the window's end year; "mean": averaged over
+    #: the window's months (as scales_dit's climate.pool=mean)
+    gmt_pool: str = "last"
     cond_dim: int = 512
     #: number of ESMs; set by train.py from data.esms (1 = one ESM)
     n_esm: int = 1
@@ -187,6 +191,8 @@ class Config:
         m, c, t = self.model, self.crop, self.train
         if c.window > m.max_window:
             raise ValueError(f"crop.window ({c.window}) exceeds model.max_window ({m.max_window})")
+        if m.gmt_pool not in ("last", "mean"):
+            raise ValueError(f"model.gmt_pool must be 'last' or 'mean', got {m.gmt_pool!r}")
         if m.d_model % m.n_heads:
             raise ValueError(f"model.d_model ({m.d_model}) must be divisible by model.n_heads")
         if m.gmt_d_model % m.gmt_heads:
@@ -236,7 +242,8 @@ class Config:
             f"  denoiser    : d_model={m.d_model} depth={m.depth} heads={m.n_heads} "
             f"qk_norm={m.qk_norm} dropout={m.dropout:g}",
             f"  gmt encoder : d_model={m.gmt_d_model} depth={m.gmt_depth} heads={m.gmt_heads} "
-            f"elapsed_time={m.use_elapsed_time_feature}, gmt_positional={m.gmt_positional}",
+            f"elapsed_time={m.use_elapsed_time_feature}, gmt_positional={m.gmt_positional}, "
+            f"gmt_pool={m.gmt_pool}",
             f"  flow        : rectified flow, {self.flow.sample_steps} Euler steps",
             f"  training    : {t.max_steps} steps, batch {t.batch_size}, lr {t.lr:g}, "
             f"wd={t.weight_decay:g}, amp={t.amp}",

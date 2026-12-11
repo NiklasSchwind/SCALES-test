@@ -63,6 +63,24 @@ def gmt_path_features(gmt_annual_norm, end_idx, use_elapsed=True):
     return np.asarray(feats, dtype=np.float32)
 
 
+def window_path_features(gmt_annual_norm, start, n, use_elapsed=True):
+    """Path features averaged over the n months starting at trajectory month
+    `start` (each year weighted by its months in the window): the "mean"
+    window summary (model.gmt_pool=mean), as scales_dit's climate.pool=mean."""
+    yrs = np.minimum((start + np.arange(n)) // 12, len(gmt_annual_norm) - 1)
+    uy, cnt = np.unique(yrs, return_counts=True)
+    f = np.stack([gmt_path_features(gmt_annual_norm, int(y), use_elapsed) for y in uy])
+    return (f * cnt[:, None]).sum(0) / cnt.sum()
+
+
+def window_features(gmt_annual_norm, start, n, end_year, model_cfg):
+    """The path features of one window for model.gmt_pool."""
+    use = model_cfg.use_elapsed_time_feature
+    if getattr(model_cfg, "gmt_pool", "last") == "mean":
+        return window_path_features(gmt_annual_norm, start, n, use).astype(np.float32)
+    return gmt_path_features(gmt_annual_norm, end_year, use)
+
+
 def n_gmt_features(model_cfg):
     return N_GMT_FEATURES_BASE + int(model_cfg.use_elapsed_time_feature)
 
@@ -261,7 +279,7 @@ class CropDataset(Dataset):
             ctx[:, :L] = y[:, :L]
             ctx_mask[:L] = 1.0
         month_idx = ((np.arange(x, x + W) + self.norm.start_month) % 12).astype(np.int64)
-        feats = gmt_path_features(gmt, end_year, self.cfg.model.use_elapsed_time_feature)
+        feats = window_features(gmt, x, W, end_year, self.cfg.model)
         return dict(
             x0=torch.from_numpy(np.ascontiguousarray(y)),
             ctx=torch.from_numpy(ctx),
@@ -271,6 +289,8 @@ class CropDataset(Dataset):
             end_year=torch.tensor(end_year, dtype=torch.long),
             gmt_feats=torch.from_numpy(feats),
             esm_id=torch.tensor(self.esm_ids[local], dtype=torch.long),
+            win_start=torch.tensor(x, dtype=torch.long),
+            win_len=torch.tensor(W, dtype=torch.long),
         )
 
 

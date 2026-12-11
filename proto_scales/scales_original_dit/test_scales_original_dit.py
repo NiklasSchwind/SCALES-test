@@ -172,9 +172,11 @@ def test_splits():
     assert len({groups[i] for i in va}) == 1 and not {groups[i] for i in va} & {groups[i] for i in tr}
 
 
-def test_train_save_load_sample(tmp_path):
+@pytest.mark.parametrize("pool", ["last", "mean"])
+def test_train_save_load_sample(tmp_path, pool):
     from proto_scales.scales_original_dit.train import train_from_sims
     cfg = small_cfg()
+    cfg.model.gmt_pool = pool
     ss = sims(Y=12)
     tr, va = member_split([s["group"] for s in ss])
     _, _, scs = fitted_model(cfg, ss)
@@ -242,3 +244,39 @@ def test_channel_norm_keeps_seasonal_cycle():
     a = model.to_mm(torch.tensor(y.T[None], dtype=torch.float32), torch.tensor([30]))
     back = model.from_mm(a, torch.tensor([30]))[0].numpy().T
     np.testing.assert_allclose(back[:R], y[:R], rtol=1e-4, atol=1e-4)
+
+
+def test_gmt_pool_mean():
+    """gmt_pool=mean: month-weighted mean of the yearly encoder states over
+    the window, path features averaged the same way; last ignores the window."""
+    from proto_scales.scales_original_dit.data import (gmt_path_features, n_gmt_features,
+                                                       window_features, window_path_features)
+    g = gsat(30)
+    # window of 30 months from month 18: years 1 (6 months), 2 (12), 3 (12)
+    f = window_path_features(g, 18, 30)
+    ref = (6 * gmt_path_features(g, 1) + 12 * gmt_path_features(g, 2)
+           + 12 * gmt_path_features(g, 3)) / 30
+    np.testing.assert_allclose(f, ref, rtol=1e-6)
+    torch.manual_seed(0)
+    cfg = small_cfg()
+    F = n_gmt_features(cfg.model)
+    np.testing.assert_allclose(window_features(g, 18, 30, 3, cfg.model), gmt_path_features(g, 3, False))
+    G = torch.tensor(g, dtype=torch.float32)[None].repeat(2, 1)
+    feats = torch.randn(2, F)
+    ws, wl = torch.tensor([18, 0]), torch.tensor([30, 24])
+    enc_last = build_model(cfg, R, R).net.gmt_encoder.eval()
+    cfg.model.gmt_pool = "mean"
+    enc_mean = build_model(cfg, R, R).net.gmt_encoder.eval()
+    enc_mean.load_state_dict(enc_last.state_dict())
+    captured = {}
+    enc_mean.norm.register_forward_hook(lambda m, i, o: captured.__setitem__("h", o))
+    with torch.no_grad():
+        out = enc_mean(G, torch.tensor([3, 1]), feats, ws, wl)
+        h = captured["h"]
+        hm0 = (6 * h[0, 1] + 12 * h[0, 2] + 12 * h[0, 3]) / 30
+        hm1 = (h[1, 0] + h[1, 1]) / 2
+        ref = enc_mean.head(torch.cat([torch.stack([hm0, hm1]), feats], -1))
+        torch.testing.assert_close(out, ref)
+        a = enc_last(G, torch.tensor([3, 1]), feats)
+        b = enc_last(G, torch.tensor([3, 1]), feats, ws, wl)
+        torch.testing.assert_close(a, b)

@@ -52,7 +52,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from proto_scales.scales_original_dit.data import (MONTHS, Normalizer, gmt_path_features,
+from proto_scales.scales_original_dit.data import (MONTHS, Normalizer, gmt_path_features, window_features,
                                                    n_gmt_features)
 
 # ─────────────────────────── MISCH-MASCH network (verbatim) ──────────────────
@@ -194,9 +194,12 @@ class GMTEncoder(nn.Module):
             nn.Linear(m.cond_dim, m.cond_dim),
         )
         self.max_years = m.gmt_max_years
+        self.pool = getattr(m, "gmt_pool", "last")
 
-    def forward(self, gmt, end_year, feats):
-        """gmt: (B, Y) normalised annual GMT. end_year: (B,). feats: (B, F)."""
+    def forward(self, gmt, end_year, feats, win_start=None, win_len=None):
+        """gmt: (B, Y) normalised annual GMT. end_year: (B,). feats: (B, F).
+        gmt_pool=mean also needs win_start, win_len (B,): the window's first
+        trajectory month and its length."""
         B, Y = gmt.shape
         if Y > self.max_years:
             raise ValueError(f"GMT history of {Y} years exceeds gmt_max_years={self.max_years}")
@@ -206,8 +209,18 @@ class GMTEncoder(nn.Module):
         for blk in self.blocks:
             h = blk(h)
         h = self.norm(h)
-        idx = end_year.clamp(0, Y - 1).view(B, 1, 1).expand(B, 1, h.shape[-1])
-        h_end = h.gather(1, idx).squeeze(1)
+        if self.pool == "mean":
+            # mean of the yearly states over the window's months (each year
+            # weighted by its months in the window)
+            n = int(win_len.max())
+            j = torch.arange(n, device=h.device)
+            yi = ((win_start.view(B, 1) + j) // 12).clamp(0, Y - 1)            # (B, n)
+            valid = (j.view(1, n) < win_len.view(B, 1)).to(h.dtype)
+            hs = h.gather(1, yi.unsqueeze(-1).expand(B, n, h.shape[-1]))
+            h_end = (hs * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True)
+        else:
+            idx = end_year.clamp(0, Y - 1).view(B, 1, 1).expand(B, 1, h.shape[-1])
+            h_end = h.gather(1, idx).squeeze(1)
         return self.head(torch.cat([h_end, feats], dim=-1))
 
 
@@ -245,13 +258,14 @@ class MischMaschDiT(nn.Module):
     def n_params(self):
         return sum(p.numel() for p in self.parameters())
 
-    def forward(self, x_t, t, ctx, ctx_mask, gmt, end_year, gmt_feats, month_idx, esm_id=None):
+    def forward(self, x_t, t, ctx, ctx_mask, gmt, end_year, gmt_feats, month_idx, esm_id=None,
+                win_start=None, win_len=None):
         B, C, W = x_t.shape
         tok = torch.cat([x_t, ctx, ctx_mask.unsqueeze(1)], dim=1)
         h = self.in_proj(tok.transpose(1, 2))
         h = h + self.pos_emb[:, :W] + self.month_emb(month_idx)
         c = self.t_mlp(timestep_embedding(t, self.d))
-        c = c + self.cond_proj(self.gmt_encoder(gmt, end_year, gmt_feats))
+        c = c + self.cond_proj(self.gmt_encoder(gmt, end_year, gmt_feats, win_start, win_len))
         if esm_id is not None:
             c = c + self.esm_emb(esm_id)
         for blk in self.blocks:
@@ -270,7 +284,8 @@ class ScalesOriginalDiT(nn.Module):
     """`MischMaschDiT` (as `net`) + rectified flow + the MISCH-MASCH
     normaliser and our run's StandardScalers as buffers + our inference API."""
 
-    COND_KEYS = ("ctx", "ctx_mask", "gmt", "end_year", "gmt_feats", "month_idx", "esm_id")
+    COND_KEYS = ("ctx", "ctx_mask", "gmt", "end_year", "gmt_feats", "month_idx", "esm_id",
+                 "win_start", "win_len")
 
     def __init__(self, cfg, n_tas, n_pr):
         super().__init__()
@@ -447,11 +462,13 @@ class ScalesOriginalDiT(nn.Module):
                 mask[:, :L] = 1.0
             start = s0 + w0
             end_year = (start + Wn) // MONTHS - 1
-            feats = np.stack([gmt_path_features(Gn[b], int(end_year[b]), self.use_elapsed)
+            st_np = start.detach().cpu().numpy()
+            feats = np.stack([window_features(Gn[b], int(st_np[b]), Wn, int(end_year[b]), self.cfg.model)
                               for b in range(B)])
             cond = dict(ctx=ctx, ctx_mask=mask, gmt=G.float(), end_year=end_year,
                         gmt_feats=torch.from_numpy(feats).to(dev),
-                        month_idx=_months(start, Wn, dev) % MONTHS, esm_id=esm)
+                        month_idx=_months(start, Wn, dev) % MONTHS, esm_id=esm,
+                        win_start=start.to(dev), win_len=torch.full((B,), Wn, device=dev))
             x = self.sample_window(cond, (B, C, Wn), n_steps, generator)
             buf[..., filled:filled + n_gen] = x[..., L:]
             if true_fut is None:
