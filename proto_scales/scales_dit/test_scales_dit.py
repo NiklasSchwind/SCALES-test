@@ -330,3 +330,184 @@ def test_leaky_cum_feature():
         cfg.model.cum_feature, cfg.model.mean_feature = cum, mean
         assert n_gmt_features(cfg.model) == n
         assert gmt_path_features(g, 50, cum=cum, mean=mean).shape == (n,)
+
+
+# ───────────────────────────── multi-ESM (z_cnp) ─────────────────────────────
+def multi_cfg(z_dim=3, context_len=36):
+    cfg = small_cfg()
+    cfg.cnp.z_dim, cfg.cnp.context_len, cfg.cnp.r_dim, cfg.cnp.hidden = z_dim, context_len, 16, 16
+    cfg.model.n_esm = 2
+    return cfg.finalize()
+
+
+def multi_sims(Y=12):
+    """2 ESMs x 2 scenarios x 2 members; ESM 1 warmer and noisier."""
+    ss = []
+    for e in range(2):
+        for k in range(2):
+            for r in range(2):
+                s = sims(n=1, Y=Y)[0]
+                s["y"] = s["y"] * (1.0 + e) + e + 0.1 * (2 * k + r)   # distinct runs
+                s.update(esm_id=e, group=f"E{e}/s{k}", name=f"E{e}/s{k}:{r}")
+                ss.append(s)
+    return ss
+
+
+def test_single_esm_model_unchanged_by_cnp_section():
+    model = build_model(small_cfg(), R, R)
+    keys = model.state_dict().keys()
+    assert not any(".cnp." in k or "z_proj" in k for k in keys)
+    assert model.net.gmt_encoder.head[0].in_features == 16 + 8
+    assert not model.multi_esm and model.history_len == small_cfg().crop.window - 12
+
+
+def test_cnp_encoder_masked_mean_ignores_padding():
+    from proto_scales.scales_dit.model import CNPEncoder
+    torch.manual_seed(0)
+    enc = CNPEncoder(5, 3, 8, 8)
+    pts = torch.randn(1, 10, 5)
+    mask = torch.zeros(1, 10)
+    mask[:, :6] = 1
+    a = enc(pts, mask)
+    pts2 = pts.clone()
+    pts2[:, 6:] = 100.0
+    b = enc(pts2, mask)
+    torch.testing.assert_close(a[0], b[0])
+    torch.testing.assert_close(a[0], enc(pts[:, :6], torch.ones(1, 6))[0])
+    assert (a[1] >= 0.1).all()
+
+
+def test_cnp_pool_draws_another_run_of_the_same_esm():
+    from proto_scales.scales_dit.data import CNPPool, CropDataset
+    cfg = multi_cfg(context_len=48)
+    ss = multi_sims()
+    ss[7]["y"] = ss[7]["y"][:, :36]                      # a short run: masked context
+    ss[7]["gmt"] = ss[7]["gmt"][:3]
+    norm = Normalizer.fit([s["y"] for s in ss], [s["gmt"] for s in ss], R, R, "signed_cbrt")
+    cfg.crop.window = 24
+    ds = CropDataset(ss, norm, cfg.finalize(), list(range(8)), train=True)
+    pool = CNPPool(ds, 48)
+    rng = np.random.default_rng(0)
+    seen = set()
+    for _ in range(200):
+        it = pool.sample(1, 4, rng)
+        f = it["cnp_field"].numpy()
+        n = int(it["cnp_mask"].sum())
+        match = [j for j in range(8) if any(
+            np.allclose(ds.targets[j][:, a:a + n], f[:, :n]) for a in range(ds.targets[j].shape[1] - n + 1))]
+        assert match and all(ds.esm_ids[j] == 1 and ds.sim_ids[j] != 4 for j in match)
+        seen.add(n)
+        assert (f[:, n:] == 0).all()
+    assert seen == {48, 36}                              # full sets and the short run
+    assert pool.n_fallback == 0
+    # an ESM with a single run falls back to it
+    ds1 = CropDataset(ss, norm, cfg, [0, 4], train=True)
+    p1 = CNPPool(ds1, 48)
+    p1.sample(1, 4, rng)
+    assert p1.n_fallback == 1
+
+
+def test_z_cnp_enters_adaln_and_gmt_head_and_is_trained():
+    torch.manual_seed(0)
+    cfg = multi_cfg()
+    model = build_model(cfg, R, R)
+    net = model.net
+    assert net.gmt_encoder.head[0].in_features == 16 + 8 + 3
+    with torch.no_grad():                              # leave the zero-init start
+        for mod in (net.out_proj, net.ada_out[1], net.z_proj[-1], *[b.ada[-1] for b in net.blocks]):
+            for p in mod.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+    model.eval()
+    W, B = cfg.crop.window, 2
+    F = n_gmt_features(cfg.model)
+    base = dict(x_t=torch.randn(B, C, W), t=torch.full((B,), 300.0), ctx=torch.zeros(B, C, W),
+                ctx_mask=torch.zeros(B, W), gmt=torch.randn(B, 10), end_year=torch.tensor([3, 3]),
+                gmt_feats=torch.randn(B, F), month_idx=torch.arange(W).repeat(B, 1) % 12)
+    z0, z1 = torch.zeros(B, 3), torch.ones(B, 3)
+    with torch.no_grad():
+        out = lambda z: net(**base, z=z)
+        assert not torch.allclose(out(z0), out(z1))
+        # path 1: GMT head only (adaLN MLP silenced)
+        zp = [p.clone() for p in net.z_proj[-1].parameters()]
+        for p in net.z_proj[-1].parameters():
+            p.zero_()
+        assert not torch.allclose(out(z0), out(z1))
+        for p, v in zip(net.z_proj[-1].parameters(), zp):
+            p.copy_(v)
+        # path 2: adaLN only (z columns of the GMT head silenced)
+        net.gmt_encoder.head[0].weight[:, -3:] = 0
+        assert not torch.allclose(out(z0), out(z1))
+    with pytest.raises(ValueError):
+        net(**base)                                     # z required
+    # the CNP encoder gets gradient from the flow loss (+ KL), and KL only in training
+    model.train()
+    ss = multi_sims()
+    from proto_scales.scales_dit.data import CNPPool, CropDataset, collate
+    norm = Normalizer.fit([s["y"] for s in ss], [s["gmt"] for s in ss], R, R, "signed_cbrt")
+    model.set_normalizer(norm)
+    ds = CropDataset(ss, norm, cfg, list(range(8)), train=True)
+    ds.cnp_pool = CNPPool(ds, cfg.cnp.context_len)
+    batch = collate([ds[i] for i in (0, 200, 400, 700)])
+    batch["ctx_mask"].zero_()                           # no DiT context: z still there
+    batch["ctx"].zero_()
+    loss = model.flow_loss(batch, torch.Generator().manual_seed(0))
+    loss.backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in net.cnp.parameters())
+    model.eval()
+    with torch.no_grad():
+        l_eval = model.flow_loss(batch, torch.Generator().manual_seed(0))
+        mu = model._last_mu.clone()
+        model.flow_loss(batch, torch.Generator().manual_seed(1))
+        torch.testing.assert_close(mu, model._last_mu)   # eval: the mean, deterministic
+    assert torch.isfinite(l_eval)
+
+
+def test_val_scenarios_across_esms():
+    from proto_scales.scales_dit.train import split_sims
+    cfg = multi_cfg()
+    ss = multi_sims()
+    cfg.crop.val_scenarios = ["s1"]
+    tr, va = split_sims(ss, cfg)
+    assert {ss[i]["group"] for i in va} == {"E0/s1", "E1/s1"}
+    cfg.crop.val_scenarios = ["E1/s0"]
+    tr, va = split_sims(ss, cfg)
+    assert {ss[i]["group"] for i in va} == {"E1/s0"}
+    cfg.crop.val_scenarios = ["s9"]
+    with pytest.raises(ValueError):
+        split_sims(ss, cfg)
+
+
+def test_multi_esm_train_save_load_sample(tmp_path):
+    from proto_scales.scales_dit.train import train_from_sims
+    torch.manual_seed(0)
+    cfg = multi_cfg(context_len=36)
+    ss = multi_sims(Y=14)
+    tr = [i for i, s in enumerate(ss) if not s["name"].endswith(":1") or s["group"] == "E0/s0"]
+    va = [i for i in range(len(ss)) if i not in tr]
+    _, _, scs = fitted_model(cfg, ss)
+    for name, sc in zip(("y_scaler.out", "pr_scaler.out", "u_scaler.out"), scs):
+        sc.save(os.path.join(tmp_path, name))
+    (tmp_path / "regions.txt").write_text("\n".join(f"R{i}" for i in range(R)))
+    res = train_from_sims(ss, cfg, str(tmp_path), tr, va, scs, verbose=False)
+    model, tas_sc, pr_sc, u_sc = load_scales_dit_annual(str(tmp_path), R, device="cpu")
+    assert model.multi_esm and model.history_len == max(cfg.crop.window - 12, 36)
+    s = ss[5]
+    u = torch.tensor(u_sc.transform(s["u"][None]), dtype=torch.float32)
+    y = s["y"].T[None].astype(np.float32)
+    tas = torch.tensor(tas_sc.transform(y[..., :R]), dtype=torch.float32)
+    pr = torch.tensor(pr_sc.transform(y[..., R:]), dtype=torch.float32)
+    g = torch.Generator().manual_seed(0)
+    out = model.sample_blocks(tas[:, :60], pr[:, :60], u[:, :60], u[:, 60:108], generator=g)
+    assert out[0].shape == (1, 48, R) and torch.isfinite(out[0]).all()
+    mu, sd = model.last_z_cnp
+    assert mu.shape == (1, 3) and (sd > 0).all()
+    # only the last context_len months of the history set z
+    out2 = model.sample_blocks(tas[:, :60], pr[:, :60], u[:, :60], u[:, 60:108], generator=g)
+    tas_mod = tas.clone()
+    tas_mod[:, :60 - 36] += 5.0
+    model.sample_blocks(tas_mod[:, :60], pr[:, :60], u[:, :60], u[:, 60:108], generator=g)
+    torch.testing.assert_close(model.last_z_cnp[0], mu)
+    # explicit z (counterfactual ESM) and no history
+    model.sample_blocks(tas[:, :0], pr[:, :0], u[:, :0], u[:, :48], generator=g, z_cnp=torch.zeros(3))
+    with pytest.raises(ValueError):
+        model.sample_blocks(tas[:, :0], pr[:, :0], u[:, :0], u[:, :48], generator=g)

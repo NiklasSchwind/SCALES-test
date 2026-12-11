@@ -265,8 +265,11 @@ class CropDataset(Dataset):
     normalised annual GMT of the whole sim, end_year (), gmt_feats (F,),
     esm_id ()."""
 
-    def __init__(self, sims, normalizer, cfg, sim_indices=None, train=True):
+    def __init__(self, sims, normalizer, cfg, sim_indices=None, train=True, cnp_pool=None):
+        """cnp_pool (multi-ESM): a CNPPool; items then also carry the z_cnp
+        context set cnp_field (C, Lc), cnp_gmt, cnp_month, cnp_mask (Lc,)."""
         self.cfg = cfg
+        self.cnp_pool = cnp_pool
         c = cfg.crop
         self.norm = normalizer
         self.train = train
@@ -276,6 +279,7 @@ class CropDataset(Dataset):
         self.targets: List[np.ndarray] = []
         self.gmts: List[np.ndarray] = []
         self.esm_ids: List[int] = []
+        self.sim_ids: List[int] = []                 # index into `sims`
         self.index: List[Tuple[int, int]] = []
         step = 12 if c.january_start else 1
         for local, gi in enumerate(sim_indices):
@@ -284,6 +288,7 @@ class CropDataset(Dataset):
             self.targets.append(np.ascontiguousarray(y))
             self.gmts.append(normalizer.transform_gmt(s["gmt"]))
             self.esm_ids.append(int(s.get("esm_id", 0)))
+            self.sim_ids.append(int(gi))
             for x in range(0, y.shape[1] - c.window + 1, step):
                 self.index.append((local, x))
         self._ctx_choices = np.asarray(list(c.context_lengths), dtype=np.int64)
@@ -312,7 +317,7 @@ class CropDataset(Dataset):
             ctx_mask[:L] = 1.0
         month_idx = ((np.arange(x, x + W) + self.norm.start_month) % 12).astype(np.int64)
         feats = window_features(gmt, x, W, end_year, self.cfg.model)
-        return dict(
+        item = dict(
             x0=torch.from_numpy(np.ascontiguousarray(y)),
             ctx=torch.from_numpy(ctx),
             ctx_mask=torch.from_numpy(ctx_mask),
@@ -324,6 +329,49 @@ class CropDataset(Dataset):
             win_start=torch.tensor(x, dtype=torch.long),
             win_len=torch.tensor(W, dtype=torch.long),
         )
+        if self.cnp_pool is not None:
+            item.update(self.cnp_pool.sample(self.esm_ids[local], self.sim_ids[local], rng))
+        return item
+
+
+class CNPPool:
+    """Context sets for z_cnp, drawn from the TRAINING trajectories (those of
+    `dataset`, a CropDataset, whose normalised arrays it shares): for an item
+    of ESM e from trajectory k, a random `context_len`-month stretch of
+    another training trajectory of ESM e (k itself only if ESM e has no other;
+    counted in n_fallback). Shorter trajectories give a shorter, masked set."""
+
+    def __init__(self, dataset, context_len):
+        self.ds = dataset
+        self.L = int(context_len)
+        self.by_esm = {}
+        for local, e in enumerate(dataset.esm_ids):
+            self.by_esm.setdefault(e, []).append(local)
+        self.n_fallback = 0
+
+    def sample(self, esm_id, sim_id, rng):
+        cand = [j for j in self.by_esm.get(esm_id, []) if self.ds.sim_ids[j] != sim_id]
+        if not cand:
+            cand = self.by_esm.get(esm_id, [])
+            if not cand:
+                raise ValueError(f"no training trajectory of ESM {esm_id} for its z_cnp context")
+            self.n_fallback += 1
+        j = cand[int(rng.integers(len(cand)))]
+        y, g = self.ds.targets[j], self.ds.gmts[j]
+        T = y.shape[1]
+        n = min(self.L, T)
+        a = int(rng.integers(T - n + 1))
+        months = np.arange(a, a + n)
+        field = np.zeros((y.shape[0], self.L), dtype=np.float32)
+        field[:, :n] = y[:, a:a + n]
+        gm = np.zeros(self.L, dtype=np.float32)
+        gm[:n] = g[np.minimum(months // 12, len(g) - 1)]
+        mon = np.zeros(self.L, dtype=np.int64)
+        mon[:n] = (months + self.ds.norm.start_month) % 12
+        mask = np.zeros(self.L, dtype=np.float32)
+        mask[:n] = 1.0
+        return dict(cnp_field=torch.from_numpy(field), cnp_gmt=torch.from_numpy(gm),
+                    cnp_month=torch.from_numpy(mon), cnp_mask=torch.from_numpy(mask))
 
 
 def collate(batch):

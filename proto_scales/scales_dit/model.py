@@ -169,11 +169,40 @@ class PlainBlock(nn.Module):
         return x
 
 
+class CNPEncoder(nn.Module):
+    """Context set -> q(z_cnp) = (mu, sigma) [B, z_dim]: a shared MLP per point,
+    masked mean over points, a head; sigma >= sigma_min (as
+    scales_dit_archive's CNPContextEncoder, with a mask for short contexts)."""
+
+    def __init__(self, point_dim, z_dim, r_dim=128, hidden=256, sigma_min=0.1):
+        super().__init__()
+        self.z_dim, self.sigma_min = int(z_dim), float(sigma_min)
+        self.point_mlp = nn.Sequential(
+            nn.Linear(point_dim, hidden), nn.SiLU(),
+            nn.Linear(hidden, hidden), nn.SiLU(),
+            nn.Linear(hidden, r_dim))
+        self.head = nn.Sequential(nn.Linear(r_dim, hidden), nn.SiLU(),
+                                  nn.Linear(hidden, 2 * z_dim))
+
+    def forward(self, points, mask):
+        """points [B, L, point_dim], mask [B, L] (1 = a context month)."""
+        w = mask.to(points.dtype).unsqueeze(-1)
+        r = (self.point_mlp(points) * w).sum(1) / w.sum(1).clamp(min=1.0)
+        mu, s = self.head(r).chunk(2, dim=-1)
+        return mu, self.sigma_min + (1.0 - self.sigma_min) * F.softplus(s)
+
+
+def cnp_kl(mu, sigma):
+    """KL(N(mu, sigma^2) || N(0, I)) summed over the last dim."""
+    return (0.5 * (mu ** 2 + sigma ** 2 - 1.0) - torch.log(sigma)).sum(-1)
+
+
 class GMTEncoder(nn.Module):
     """Encodes the full GMT history up to a given year into a vector (causal:
-    one pass gives a valid embedding at every year end)."""
+    one pass gives a valid embedding at every year end). With z_dim > 0 the
+    ESM latent z_cnp joins the head's input (GMT conditioning per ESM)."""
 
-    def __init__(self, m, n_feats):
+    def __init__(self, m, n_feats, z_dim=0):
         super().__init__()
         d = m.gmt_d_model
         self.in_proj = nn.Linear(1, d)
@@ -183,15 +212,15 @@ class GMTEncoder(nn.Module):
         ])
         self.norm = nn.LayerNorm(d)
         self.head = nn.Sequential(
-            nn.Linear(d + n_feats, m.cond_dim), nn.SiLU(),
+            nn.Linear(d + n_feats + z_dim, m.cond_dim), nn.SiLU(),
             nn.Linear(m.cond_dim, m.cond_dim),
         )
         self.pool = getattr(m, "gmt_pool", "last")
 
-    def forward(self, gmt, end_year, feats, win_start=None, win_len=None):
+    def forward(self, gmt, end_year, feats, win_start=None, win_len=None, z=None):
         """gmt: (B, Y) normalised annual GMT. end_year: (B,). feats: (B, F).
         gmt_pool=mean also needs win_start, win_len (B,): the window's first
-        trajectory month and its length."""
+        trajectory month and its length. z: (B, z_dim) z_cnp (multi-ESM)."""
         B, Y = gmt.shape
         h = self.in_proj(gmt.unsqueeze(-1))          # no positions: no clock
         for blk in self.blocks:
@@ -209,14 +238,17 @@ class GMTEncoder(nn.Module):
         else:
             idx = end_year.clamp(0, Y - 1).view(B, 1, 1).expand(B, 1, h.shape[-1])
             h_end = h.gather(1, idx).squeeze(1)
-        return self.head(torch.cat([h_end, feats], dim=-1))
+        parts = [h_end, feats] + ([z.to(h_end.dtype)] if z is not None else [])
+        return self.head(torch.cat(parts, dim=-1))
 
 
 class MischMaschDiT(nn.Module):
     """Denoiser / velocity network for a (C, W) window of regional tas/pr.
     `m`: the model config, `C`: number of channels (their cfg.data.n_channels)."""
 
-    def __init__(self, m, C, n_gmt_feats):
+    def __init__(self, m, C, n_gmt_feats, cnp=None):
+        """cnp: the CNPConfig (z_dim > 0: multi-ESM with z_cnp; then the ESM
+        id embedding is not used)."""
         super().__init__()
         d = m.d_model
         self.C, self.d = C, d
@@ -227,10 +259,17 @@ class MischMaschDiT(nn.Module):
         nn.init.normal_(self.month_emb.weight, std=0.02)
 
         self.t_mlp = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-        self.gmt_encoder = GMTEncoder(m, n_gmt_feats)
+        self.z_dim = int(cnp.z_dim) if cnp is not None else 0
+        self.gmt_encoder = GMTEncoder(m, n_gmt_feats, self.z_dim)
         self.cond_proj = nn.Sequential(nn.Linear(m.cond_dim, d), nn.SiLU(), nn.Linear(d, d))
         self.esm_emb = nn.Embedding(max(m.n_esm, 1), d)
         nn.init.zeros_(self.esm_emb.weight)
+        if self.z_dim:
+            # q(z_cnp | context): point = field (C) + GMT + sin/cos month
+            self.cnp = CNPEncoder(C + 3, self.z_dim, cnp.r_dim, cnp.hidden, cnp.sigma_min)
+            self.z_proj = nn.Sequential(nn.Linear(self.z_dim, d), nn.SiLU(), nn.Linear(d, d))
+            nn.init.zeros_(self.z_proj[-1].weight)
+            nn.init.zeros_(self.z_proj[-1].bias)
 
         self.blocks = nn.ModuleList([
             DiTBlock(d, m.n_heads, m.mlp_ratio, m.dropout, qk_norm=m.qk_norm)
@@ -247,14 +286,19 @@ class MischMaschDiT(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def forward(self, x_t, t, ctx, ctx_mask, gmt, end_year, gmt_feats, month_idx, esm_id=None,
-                win_start=None, win_len=None):
+                win_start=None, win_len=None, z=None):
         B, C, W = x_t.shape
         tok = torch.cat([x_t, ctx, ctx_mask.unsqueeze(1)], dim=1)
         h = self.in_proj(tok.transpose(1, 2))
         h = h + self.pos_emb[:, :W] + self.month_emb(month_idx)
         c = self.t_mlp(timestep_embedding(t, self.d))
-        c = c + self.cond_proj(self.gmt_encoder(gmt, end_year, gmt_feats, win_start, win_len))
-        if esm_id is not None:
+        if self.z_dim and z is None:
+            raise ValueError("a multi-ESM (z_cnp) model needs z")
+        c = c + self.cond_proj(self.gmt_encoder(gmt, end_year, gmt_feats, win_start, win_len,
+                                                z if self.z_dim else None))
+        if self.z_dim:
+            c = c + self.z_proj(z.to(c.dtype))
+        elif esm_id is not None:
             c = c + self.esm_emb(esm_id)
         for blk in self.blocks:
             h = blk(h, c)
@@ -273,7 +317,7 @@ class ScalesDiT(nn.Module):
     normaliser and our run's StandardScalers as buffers + our inference API."""
 
     COND_KEYS = ("ctx", "ctx_mask", "gmt", "end_year", "gmt_feats", "month_idx", "esm_id",
-                 "win_start", "win_len")
+                 "win_start", "win_len", "z")
 
     def __init__(self, cfg, n_tas, n_pr):
         super().__init__()
@@ -281,7 +325,11 @@ class ScalesDiT(nn.Module):
         self.n_tas, self.n_pr = int(n_tas), int(n_pr)
         self.y_dim = self.n_tas
         C = self.C = self.n_tas + self.n_pr
-        self.net = MischMaschDiT(cfg.model, C, n_gmt_features(cfg.model))
+        self.net = MischMaschDiT(cfg.model, C, n_gmt_features(cfg.model), cfg.cnp)
+        self.z_dim = self.net.z_dim
+        self.cnp_len = int(cfg.cnp.context_len)
+        self.kl_weight = float(cfg.cnp.kl_weight)
+        self.last_z_cnp = None             # (mu, sigma) of the last sample_blocks call
         self.window = cfg.crop.window
         self.stride = cfg.crop.stride
         self.time_scale = float(cfg.flow.time_scale)
@@ -301,7 +349,11 @@ class ScalesDiT(nn.Module):
 
     # ---- API attributes (scales_dit_archive / SSM+DiT) ------------------------------
     dit_residual = False
-    multi_esm = False
+
+    @property
+    def multi_esm(self):
+        """True with z_cnp (the eval then passes history_len months)."""
+        return self.z_dim > 0
 
     @property
     def context_len(self):
@@ -315,8 +367,8 @@ class ScalesDiT(nn.Module):
     @property
     def history_len(self):
         """Months of history worth passing: the last window can take up to
-        window - 12 months of context."""
-        return self.window - 12
+        window - 12 months of context; with z_cnp also its context set."""
+        return max(self.window - 12, self.cnp_len if self.z_dim else 0)
 
     def n_blocks(self, n_fut):
         return max(1, math.ceil(n_fut / self.block_len))
@@ -377,8 +429,34 @@ class ScalesDiT(nn.Module):
     def _net(self, x, t, cond):
         return self.net(x, t * self.time_scale, *(cond.get(k) for k in self.COND_KEYS))
 
+    # ---- z_cnp ------------------------------------------------------------------
+    def cnp_posterior(self, field, gmt, month, mask):
+        """q(z_cnp | context): field [B, C, L] (MISCH-MASCH units), gmt [B, L]
+        normalised GMT of each month's year, month [B, L] calendar month,
+        mask [B, L]. Returns (mu, sigma) [B, z_dim]."""
+        ang = (2.0 * math.pi / MONTHS) * month.to(field.dtype)
+        pts = torch.cat([field.transpose(1, 2), gmt.unsqueeze(-1).to(field.dtype),
+                         torch.sin(ang).unsqueeze(-1), torch.cos(ang).unsqueeze(-1)], dim=-1)
+        return self.net.cnp(pts.float(), mask.float())
+
+    def _z_for_batch(self, batch, generator=None):
+        """z_cnp for a training batch (sampled; the mean in eval mode) and the
+        KL term (0 in eval mode)."""
+        mu, sd = self.cnp_posterior(batch["cnp_field"], batch["cnp_gmt"],
+                                    batch["cnp_month"], batch["cnp_mask"])
+        self._last_mu = mu.detach()
+        if not self.training:
+            return mu, mu.new_zeros(())
+        eps = torch.randn(mu.shape, device=mu.device, generator=generator, dtype=mu.dtype)
+        return mu + sd * eps, cnp_kl(mu, sd).mean()
+
     def flow_loss(self, batch, generator=None):
-        """Their masked loss with a velocity target (see module docstring)."""
+        """Their masked loss with a velocity target (see module docstring);
+        multi-ESM: + kl_weight * KL(q(z_cnp) || N(0, I)) in training."""
+        kl = None
+        if self.z_dim:
+            z, kl = self._z_for_batch(batch, generator)
+            batch = dict(batch, z=z)
         x0 = batch["x0"]
         B = x0.shape[0]
         t = torch.rand(B, device=x0.device, generator=generator)
@@ -390,7 +468,8 @@ class ScalesDiT(nn.Module):
         v_pred = self._net(x_t, t, batch)
         w = (1.0 - keep).unsqueeze(1)
         se = (v_pred - (noise - x0)) ** 2 * w
-        return se.sum() / w.expand_as(se).sum().clamp(min=1.0)
+        loss = se.sum() / w.expand_as(se).sum().clamp(min=1.0)
+        return loss + self.kl_weight * kl if kl is not None else loss
 
     forward = flow_loss
 
@@ -410,14 +489,17 @@ class ScalesDiT(nn.Module):
 
     @torch.no_grad()
     def generate(self, G, s0, hist=None, n_fut=0, true_fut=None, n_steps=None,
-                 generator=None, esm_id=0):
+                 generator=None, esm_id=0, z=None):
         """
         Core sampler in MISCH-MASCH units. G [B, Y] normalised annual GMT from
         the trajectory start; hist [B, C, Lh] (Lh may be 0 / None); s0 [B]
         trajectory month of hist[..., 0] (without history: of the first
         forecast month); true_fut [B, C, n_fut]: teacher forcing (every
-        window's context from the truth). Returns [B, C, n_fut].
+        window's context from the truth). z [B, z_dim]: z_cnp (multi-ESM).
+        Returns [B, C, n_fut].
         """
+        if self.z_dim and z is None:
+            raise ValueError("a multi-ESM model needs z (see sample_blocks / infer_z)")
         B, dev = G.shape[0], G.device
         C, W, O = self.C, self.window, self.context_len
         s0 = torch.as_tensor(s0, device=dev).long().expand(B)
@@ -455,7 +537,8 @@ class ScalesDiT(nn.Module):
             cond = dict(ctx=ctx, ctx_mask=mask, gmt=G.float(), end_year=end_year,
                         gmt_feats=torch.from_numpy(feats).to(dev),
                         month_idx=_months(start, Wn, dev) % MONTHS, esm_id=esm,
-                        win_start=start.to(dev), win_len=torch.full((B,), Wn, device=dev))
+                        win_start=start.to(dev), win_len=torch.full((B,), Wn, device=dev),
+                        z=None if z is None else z.to(dev))
             x = self.sample_window(cond, (B, C, Wn), n_steps, generator)
             buf[..., filled:filled + n_gen] = x[..., L:]
             if true_fut is None:
@@ -485,9 +568,23 @@ class ScalesDiT(nn.Module):
                                                           device=u.device)
 
     @torch.no_grad()
+    def infer_z(self, hist, G, s0):
+        """q(z_cnp) from the last cnp.context_len months of a history in
+        MISCH-MASCH units: hist [B, C, L], G [B, Y] normalised annual GMT from
+        the trajectory start, s0 [B] trajectory month of hist[..., 0]."""
+        L = hist.shape[-1]
+        n = min(L, self.cnp_len)
+        m = s0.view(-1, 1).to(hist.device) + (L - n) + torch.arange(n, device=hist.device)
+        yi = (m // MONTHS).clamp(max=G.shape[1] - 1)
+        g = torch.gather(G.float().to(hist.device), 1, yi)
+        return self.cnp_posterior(hist[..., L - n:], g, m % MONTHS,
+                                  torch.ones(hist.shape[0], n, device=hist.device))
+
+    @torch.no_grad()
     def sample_blocks(self, tas_ctx, pr_ctx, u_ctx, u_fut, start_month=0, n_steps=None,
                       generator=None, tas_fut_true=None, pr_fut_true=None,
-                      return_baseline=False, enc_months=None, u_pre=None, esm_id=0):
+                      return_baseline=False, enc_months=None, u_pre=None, esm_id=0,
+                      z_cnp=None):
         """
         Same call and return as `ScalesDiT.sample_blocks`: inputs normalised
         with the run's scalers, u monthly and aligned with the field, u_pre
@@ -496,7 +593,12 @@ class ScalesDiT(nn.Module):
         history are used (a 0-month history starts unconditionally, as their
         first window). Returns (tas, pr) [B, len(u_fut), y_dim], normalised;
         with return_baseline also (None, None): there is no baseline.
-        `enc_months` is ignored. `esm_id`: index into data.esms.
+        `enc_months` is ignored. `esm_id`: index into data.esms (ESM-id
+        models only). Multi-ESM (z_cnp) models: z_cnp [B, z_dim] if given
+        (e.g. another ESM's, for counterfactuals), else the posterior mean
+        from the last cnp.context_len months of the history (pass
+        history_len months; at least a year is required); the (mu, sigma)
+        used is kept in `last_z_cnp`.
         """
         g, st = self.gsat_path(u_pre, u_ctx, u_fut, start_month)
         G = (g - self.gmt_mu) / self.gmt_sd
@@ -508,7 +610,19 @@ class ScalesDiT(nn.Module):
         true = None
         if tas_fut_true is not None:
             true = self.to_mm(self.std_to_phys(tas_fut_true[:, :H], pr_fut_true[:, :H]), s0 + Lu)
-        out = self.generate(G, s0, hist, H, true, n_steps, generator, esm_id)
+        z = None
+        if self.z_dim:
+            if z_cnp is not None:
+                z = torch.as_tensor(z_cnp, dtype=torch.float32, device=G.device).expand(
+                    G.shape[0], self.z_dim)
+                self.last_z_cnp = (z, None)
+            else:
+                if Lu < MONTHS:
+                    raise ValueError("a multi-ESM model infers z_cnp from the history: pass "
+                                     f"at least 12 (best {self.cnp_len}) months, or z_cnp")
+                self.last_z_cnp = self.infer_z(hist, G, s0)
+                z = self.last_z_cnp[0]
+        out = self.generate(G, s0, hist, H, true, n_steps, generator, esm_id, z)
         tas, pr = self.phys_to_std(self.from_mm(out, s0 + Lu))
         return (tas, pr, None, None) if return_baseline else (tas, pr)
 

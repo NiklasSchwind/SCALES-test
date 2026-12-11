@@ -35,7 +35,7 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from proto_scales.scales_dit.config import load_config
-from proto_scales.scales_dit.data import (CropDataset, Normalizer, collate,
+from proto_scales.scales_dit.data import (CNPPool, CropDataset, Normalizer, collate,
                                                    group_split, member_split,
                                                    sims_from_members)
 from proto_scales.scales_dit.model import build_model
@@ -93,28 +93,53 @@ def make_val_loader(ds_va, cfg):
 
 
 @torch.no_grad()
-def validate(model, loader, device):
-    """Deterministic: same crops, same flow times and noise, every call."""
+def validate(model, loader, device, stats=None):
+    """Deterministic: same crops, same flow times and noise, every call
+    (multi-ESM: z_cnp = posterior mean, no KL). stats (a dict, multi-ESM):
+    filled with the between/within-ESM spread of the z_cnp means."""
     model.eval()
     tot, n = 0.0, 0
+    mus, ids = [], []
     g = torch.Generator(device=device).manual_seed(0)
     for batch in loader:
-        tot += model.flow_loss(_to_device(batch, device), generator=g).item()
+        batch = _to_device(batch, device)
+        tot += model.flow_loss(batch, generator=g).item()
         n += 1
+        if getattr(model, "z_dim", 0):
+            mus.append(model._last_mu.float().cpu())
+            ids.append(batch["esm_id"].cpu())
     model.train()
+    if stats is not None and mus:
+        stats.update(cnp_spread(torch.cat(mus), torch.cat(ids)))
     return tot / max(n, 1)
+
+
+def cnp_spread(mu, esm_id):
+    """Between-ESM variance of the per-ESM mean z_cnp and mean within-ESM
+    variance (both averaged over z dims), and their ratio: z_cnp separates the
+    ESMs when the ratio is well above 1."""
+    groups = [mu[esm_id == e] for e in torch.unique(esm_id)]
+    means = torch.stack([gr.mean(0) for gr in groups])
+    between = means.var(0, unbiased=False).mean().item() if len(groups) > 1 else 0.0
+    within = torch.stack([gr.var(0, unbiased=False).mean() for gr in groups]).mean().item()
+    return dict(between=between, within=within, ratio=between / max(within, 1e-12),
+                n_esm=len(groups))
 
 
 def split_sims(sims, cfg):
     groups = [s["group"] for s in sims]
     if cfg.crop.split == "group":
         if cfg.crop.val_scenarios:
-            missing = set(cfg.crop.val_scenarios) - set(groups)
+            # several ESMs: groups are "ESM/scenario"; a bare scenario name
+            # holds out that scenario of every ESM
+            va = set(cfg.crop.val_scenarios)
+            hit = lambda g: g in va or g.split("/")[-1] in va
+            found = {v for v in va for g in groups if g == v or g.split("/")[-1] == v}
+            missing = va - found
             if missing:
                 raise ValueError(f"crop.val_scenarios not in the loaded data: {sorted(missing)}")
-            va = set(cfg.crop.val_scenarios)
-            return ([i for i, g in enumerate(groups) if g not in va],
-                    [i for i, g in enumerate(groups) if g in va])
+            return ([i for i, g in enumerate(groups) if not hit(g)],
+                    [i for i, g in enumerate(groups) if hit(g)])
         return group_split(len(sims), groups, cfg.crop.val_fraction, cfg.crop.seed)
     return member_split(groups)
 
@@ -136,7 +161,20 @@ def train_from_sims(sims, cfg, run_dir, tr_idx, va_idx, api_scalers=None, verbos
     normalizer = Normalizer.fit([s["y"] for s in sims], [s["gmt"] for s in sims], n_tas, n_pr,
                                 cfg.crop.pr_transform, per_month=cfg.crop.norm == "monthly")
     ds_tr = CropDataset(sims, normalizer, cfg, tr_idx, train=True)
-    ds_va = CropDataset(sims, normalizer, cfg, va_idx, train=False) if va_idx else None
+    pool = None
+    if cfg.cnp.z_dim:
+        # z_cnp contexts from the training trajectories, for both datasets
+        pool = CNPPool(ds_tr, cfg.cnp.context_len)
+        ds_tr.cnp_pool = pool
+        lonely = sorted(e for e, js in pool.by_esm.items() if len(js) < 2)
+        names = cfg.data.esm_list()
+        if verbose:
+            print(f"[cnp] z_dim {cfg.cnp.z_dim}; context sets of {cfg.cnp.context_len} months "
+                  f"from another training run of the same ESM; training runs per ESM: "
+                  + ", ".join(f"{names[e] if e < len(names) else e}: {len(js)}"
+                              for e, js in sorted(pool.by_esm.items()))
+                  + (f"  [ESM(s) {lonely}: only one run, its own run is used]" if lonely else ""))
+    ds_va = CropDataset(sims, normalizer, cfg, va_idx, train=False, cnp_pool=pool) if va_idx else None
     if verbose:
         n_eff = sum(sims[i]["y"].shape[1] for i in tr_idx) // cfg.crop.window
         print(f"[split] {len(tr_idx)} train sims / {len(va_idx)} val sims")
@@ -198,7 +236,8 @@ def train_from_sims(sims, cfg, run_dir, tr_idx, va_idx, api_scalers=None, verbos
                 running, gnorms, t0 = [], [], time.time()
 
             if dl_va is not None and step % tc.val_every == 0:
-                vl = validate(model, dl_va, device)
+                cstats = {}
+                vl = validate(model, dl_va, device, cstats)
                 improved = vl < best_val - 1e-5
                 if improved:
                     best_val, best_step, n_since_best = vl, step, 0
@@ -209,7 +248,10 @@ def train_from_sims(sims, cfg, run_dir, tr_idx, va_idx, api_scalers=None, verbos
                     n_since_best += 1
                 if verbose:
                     print(f"step {step:>7d}  VAL loss {vl:.4f}   best {best_val:.4f} @ {best_step}"
-                          + ("  *" if improved else f"  ({n_since_best} since best)"), flush=True)
+                          + ("  *" if improved else f"  ({n_since_best} since best)")
+                          + (f"   [cnp] between/within {cstats['between']:.3g}/{cstats['within']:.3g}"
+                             f" = {cstats['ratio']:.2f} ({cstats['n_esm']} ESMs)" if cstats else ""),
+                          flush=True)
                 if tc.spike_abort_ratio and vl > best_val * tc.spike_abort_ratio:
                     stop_reason = (f"validation loss {vl:.4f} exceeded {tc.spike_abort_ratio:g}x "
                                    f"the best ({best_val:.4f} @ step {best_step}) -- training has "

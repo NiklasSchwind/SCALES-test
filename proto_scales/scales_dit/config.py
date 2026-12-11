@@ -170,6 +170,31 @@ class ModelConfig:
 
 
 @dataclass
+class CNPConfig:
+    """
+    ESM latent z_cnp (multi-ESM runs; z_dim 0 = off). q(z_cnp | context) =
+    N(mu, sigma^2) from a context set of months of the ESM's own output: each
+    point is one month (normalised tas and pr of all regions, the year's
+    normalised GMT, sin/cos of the calendar month) through a shared MLP,
+    mean-aggregated, then a head. In training the context is a random
+    `context_len`-month stretch of ANOTHER training trajectory of the same
+    ESM, independent of the DiT window (so windows without DiT context still
+    get z_cnp, and z cannot copy the target); at inference it is the last
+    `context_len` months of the history. z_cnp enters the DiT twice: an MLP
+    (last layer zero-initialised) added to the adaLN conditioning vector, and
+    concatenated to the GMT encoder's head input, so the GMT conditioning is a
+    function of GMT and ESM. Loss: flow loss + kl_weight * KL(q || N(0, I));
+    z sampled in training, the mean at validation and inference.
+    """
+    z_dim: int = 0
+    context_len: int = 600                 # months (50 yr)
+    r_dim: int = 128
+    hidden: int = 256
+    sigma_min: float = 0.1
+    kl_weight: float = 1e-3
+
+
+@dataclass
 class FlowConfig:
     #: flow time t in [0, 1] enters the sinusoidal timestep embedding as
     #: t * time_scale, the range of their diffusion timesteps (0..999)
@@ -209,12 +234,17 @@ class Config:
     crop: CropConfig = field(default_factory=CropConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     flow: FlowConfig = field(default_factory=FlowConfig)
+    cnp: CNPConfig = field(default_factory=CNPConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
 
     def finalize(self):
         """Validate (MISCH-MASCH `Config.finalize`)."""
         self.crop.normalize()
         m, c, t = self.model, self.crop, self.train
+        k = self.cnp
+        if k.z_dim < 0 or k.context_len < 12 or not 0 < k.sigma_min < 1 or k.kl_weight < 0:
+            raise ValueError("cnp: z_dim >= 0, context_len >= 12, 0 < sigma_min < 1, "
+                             "kl_weight >= 0")
         if c.window > m.max_window:
             raise ValueError(f"crop.window ({c.window}) exceeds model.max_window ({m.max_window})")
         if m.cum_feature not in ("sum", "leaky", "none"):
@@ -277,6 +307,10 @@ class Config:
             + (f" (tau {m.cum_tau:g} yr)" if m.cum_feature == "leaky" else "")
             + f", mean_feature={m.mean_feature}",
             f"  flow        : rectified flow, {self.flow.sample_steps} Euler steps",
+            (f"  cnp         : z_dim={self.cnp.z_dim}, context {self.cnp.context_len} months "
+             f"from another run of the same ESM, kl_weight={self.cnp.kl_weight:g} "
+             f"(z -> adaLN + GMT encoder head)" if self.cnp.z_dim else
+             "  cnp         : off (z_dim 0)"),
             f"  training    : {t.max_steps} steps, batch {t.batch_size}, lr {t.lr:g}, "
             f"wd={t.weight_decay:g}, amp={t.amp}",
             f"  validation  : every {t.val_every} steps on {t.val_batches} batches, "

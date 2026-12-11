@@ -56,6 +56,13 @@ model:
 flow:
   time_scale: 1000.0
   sample_steps: 100
+cnp:
+  z_dim: 0
+  context_len: 600
+  r_dim: 128
+  hidden: 256
+  sigma_min: 0.1
+  kl_weight: 0.001
 train:
   batch_size: 64
   lr: 0.0002
