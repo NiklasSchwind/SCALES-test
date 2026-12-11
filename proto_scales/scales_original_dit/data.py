@@ -97,8 +97,10 @@ class Normalizer:
         return y
 
     @classmethod
-    def fit(cls, ys, gmts, n_tas, n_pr, pr_transform, start_month=0):
-        """ys: list of (C, T) raw fields; gmts: list of (Y,) annual GMT."""
+    def fit(cls, ys, gmts, n_tas, n_pr, pr_transform, start_month=0, per_month=True):
+        """ys: list of (C, T) raw fields; gmts: list of (Y,) annual GMT.
+        per_month=False: one mean/std per channel over all months, repeated in
+        the 12 month columns (the seasonal cycle stays in the normalised field)."""
         C = n_tas + n_pr
         s1 = np.zeros((C, 12))
         s2 = np.zeros((C, 12))
@@ -119,6 +121,8 @@ class Normalizer:
             gsum += g.sum()
             gsq += (g ** 2).sum()
             gn += g.size
+        if not per_month:
+            s1, s2, cnt = (np.repeat(a.sum(1, keepdims=True), 12, axis=1) for a in (s1, s2, cnt))
         mu = s1 / np.maximum(cnt, 1.0)
         sd = np.sqrt(np.maximum(s2 / np.maximum(cnt, 1.0) - mu ** 2, 0.0))
         sd = np.where(sd < 1e-12, 1.0, sd)

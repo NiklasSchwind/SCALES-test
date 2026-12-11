@@ -13,9 +13,11 @@ in our YAML + `--set section.key=value` format (as scales_dit):
             month, signed cube root for pr, context lengths every multiple of
             12 up to window - 12, p_no_context 0.2, val_fraction 0.15 of the
             scenarios, seed 0. Plus `split` and `inference_stride`.
-    model   MISCH-MASCH `ModelConfig` unchanged: d_model 192, depth 4, 8
-            heads, mlp_ratio 4, dropout 0.1, QK-norm; GMT encoder 128 / 4
-            layers / 4 heads, elapsed-time feature, cond_dim 512.
+    model   MISCH-MASCH `ModelConfig`: d_model 192, depth 4, 8 heads,
+            mlp_ratio 4, dropout 0.1, QK-norm; GMT encoder 128 / 4 layers /
+            4 heads, cond_dim 512. One change: no clock by default
+            (use_elapsed_time_feature and gmt_positional off; both on in
+            MISCH-MASCH and in runs saved before the switch).
     flow    replaces `DiffusionConfig`: rectified flow instead of
             v-prediction diffusion (see model.py), `sample_steps` 100 Euler
             steps (as their 100 DDIM steps).
@@ -30,6 +32,7 @@ in our YAML + `--set section.key=value` format (as scales_dit):
 """
 
 import dataclasses
+import copy
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -38,6 +41,7 @@ import yaml
 from proto_scales.scales_dit.config import DataConfig, _plain, _update, parse_value
 
 PR_TRANSFORMS = ("none", "signed_cbrt")
+NORMS = ("monthly", "channel")
 SPLITS = ("group", "member")
 
 
@@ -48,6 +52,11 @@ class CropConfig:
     #: seasonal-phase augmentation; the model has a calendar-month embedding)
     january_start: bool = False
     pr_transform: str = "signed_cbrt"      # "none" | "signed_cbrt"
+    #: "monthly" (MISCH-MASCH): mean/std per (channel, calendar month), which
+    #: removes the seasonal cycle from the normalised field. "channel": one
+    #: mean/std per channel over all months, so the network has to generate
+    #: the seasonal cycle itself (from its calendar-month embedding)
+    norm: str = "monthly"
     #: clean-prefix lengths (months) in training; empty = every multiple of 12
     #: up to window - 12. Must contain the inference overlap window - stride.
     context_lengths: List[int] = field(default_factory=list)
@@ -74,6 +83,8 @@ class CropConfig:
         if self.pr_transform not in PR_TRANSFORMS:
             raise ValueError(f"crop.pr_transform must be one of {PR_TRANSFORMS}, "
                              f"got {self.pr_transform!r}")
+        if self.norm not in NORMS:
+            raise ValueError(f"crop.norm must be one of {NORMS}, got {self.norm!r}")
         if self.split not in SPLITS:
             raise ValueError(f"crop.split must be one of {SPLITS}, got {self.split!r}")
         if not 0.0 <= self.p_no_context <= 1.0:
@@ -96,6 +107,14 @@ class CropConfig:
         return int(self.inference_stride or self.window // 2)
 
 
+#: keys added after the first runs, with the value those runs used; a saved
+#: config without the key gets this value (new runs get the dataclass default)
+LEGACY_VALUES = {
+    ("model", "use_elapsed_time_feature"): True,
+    ("model", "gmt_positional"): True,
+}
+
+
 @dataclass
 class ModelConfig:
     d_model: int = 192
@@ -109,11 +128,12 @@ class ModelConfig:
     gmt_depth: int = 4
     gmt_heads: int = 4
     gmt_max_years: int = 2048
-    use_elapsed_time_feature: bool = True
+    #: elapsed years as a GMT path feature (MISCH-MASCH: on; ours: off)
+    use_elapsed_time_feature: bool = False
     #: sinusoidal year-index positions in the GMT history encoder (MISCH-MASCH:
-    #: on). Off, together with use_elapsed_time_feature off, the model gets no
-    #: explicit clock: the encoder is a causal Transformer over the GMT values only
-    gmt_positional: bool = True
+    #: on; ours: off). With both off the model gets no explicit clock: the
+    #: encoder is a causal Transformer over the GMT values only
+    gmt_positional: bool = False
     cond_dim: int = 512
     #: number of ESMs; set by train.py from data.esms (1 = one ESM)
     n_esm: int = 1
@@ -195,8 +215,12 @@ class Config:
 
     @classmethod
     def from_dict(cls, d):
+        """For a saved run: keys it predates take the value it was trained with."""
+        d = copy.deepcopy(d or {})
+        for (sec, key), old in LEGACY_VALUES.items():
+            d.setdefault(sec, {}).setdefault(key, old)
         cfg = cls()
-        _update(cfg, d or {})
+        _update(cfg, d)
         return cfg.finalize()
 
     def summary(self):
@@ -208,7 +232,7 @@ class Config:
             f"  window      : {c.window} months ({c.window // 12} yr), january_start={c.january_start}",
             f"  context     : {cl[0]}..{cl[-1]} ({len(cl)} lengths), p_no_context={c.p_no_context}; "
             f"inference stride {c.stride}, overlap {c.window - c.stride}",
-            f"  pr transform: {c.pr_transform}",
+            f"  pr transform: {c.pr_transform} | norm: {c.norm}",
             f"  denoiser    : d_model={m.d_model} depth={m.depth} heads={m.n_heads} "
             f"qk_norm={m.qk_norm} dropout={m.dropout:g}",
             f"  gmt encoder : d_model={m.gmt_d_model} depth={m.gmt_depth} heads={m.gmt_heads} "

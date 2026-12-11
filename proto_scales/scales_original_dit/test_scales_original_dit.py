@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from proto_scales.scales_original_dit.config import Config, load_config
-from proto_scales.scales_original_dit.data import Normalizer, group_split, member_split
+from proto_scales.scales_original_dit.data import Normalizer, group_split, member_split, n_gmt_features
 from proto_scales.scales_original_dit.model import build_model, load_scales_original_dit_annual
 from proto_scales.ssm_model.scales_ssm import StandardScaler
 
@@ -63,8 +63,22 @@ def test_config_defaults_are_misch_masch():
     assert cfg.crop.context_lengths == list(range(12, 240, 12))
     assert (cfg.model.d_model, cfg.model.depth, cfg.model.n_heads, cfg.model.qk_norm) == (192, 4, 8, True)
     assert (cfg.train.batch_size, cfg.train.lr, cfg.train.max_steps) == (64, 2e-4, 25_000)
+    assert not cfg.model.use_elapsed_time_feature and not cfg.model.gmt_positional
     with pytest.raises(ValueError):
         load_config(overrides=["crop.window=250"])
+
+
+def test_old_run_config_keeps_its_clock():
+    """A config saved before gmt_positional existed (elapsed feature stored as
+    true) loads with both clocks on; an explicit value is kept."""
+    d = Config().finalize().to_dict()
+    del d["model"]["gmt_positional"]
+    d["model"]["use_elapsed_time_feature"] = True
+    m = Config.from_dict(d).model
+    assert m.use_elapsed_time_feature and m.gmt_positional
+    d = Config().finalize().to_dict()
+    m = Config.from_dict(d).model
+    assert not m.use_elapsed_time_feature and not m.gmt_positional
 
 
 def test_normalisation_matches_numpy_and_roundtrips():
@@ -90,7 +104,7 @@ def test_flow_loss_only_on_generated_positions():
     mask = torch.zeros(B, W)
     mask[:, :24] = 1
     batch = dict(x0=torch.randn(B, C, W), ctx_mask=mask, gmt=torch.randn(B, 10),
-                 end_year=torch.tensor([3, 3]), gmt_feats=torch.randn(B, 9),
+                 end_year=torch.tensor([3, 3]), gmt_feats=torch.randn(B, n_gmt_features(cfg.model)),
                  month_idx=torch.arange(W).repeat(B, 1) % 12, esm_id=torch.zeros(B, dtype=torch.long))
     batch["ctx"] = batch["x0"] * mask[:, None]
     l1 = model.flow_loss(batch, torch.Generator().manual_seed(0))
@@ -203,3 +217,28 @@ def test_no_clock_switch():
             out = enc(g, end, feats)
         same = torch.allclose(out[0], out[1], atol=1e-5)
         assert same == (not positional)
+
+
+def test_channel_norm_keeps_seasonal_cycle():
+    """crop.norm=channel: one mean/std per channel (equal month columns) that
+    match the pooled statistics; monthly differs per month."""
+    ss = sims()
+    rng = np.random.default_rng(1)
+    for s in ss:                                  # add a seasonal cycle
+        s["y"] = s["y"] + np.tile(np.arange(12), s["y"].shape[1] // 12)[None] * np.r_[[1.0] * R, [1e-6] * R][:, None]
+    ys, gs = [s["y"] for s in ss], [s["gmt"] for s in ss]
+    mon = Normalizer.fit(ys, gs, R, R, "none")
+    ch = Normalizer.fit(ys, gs, R, R, "none", per_month=False)
+    assert np.allclose(ch.mu, ch.mu[:, :1]) and np.allclose(ch.sd, ch.sd[:, :1])
+    allv = np.concatenate(ys, axis=1)
+    np.testing.assert_allclose(ch.mu[:, 0], allv.mean(1), rtol=1e-8)
+    np.testing.assert_allclose(ch.sd[:, 0], allv.std(1), rtol=1e-6)
+    assert not np.allclose(mon.mu, mon.mu[:, :1])
+    cfg = small_cfg()
+    cfg.crop.norm = "channel"
+    model = build_model(cfg.finalize(), R, R)
+    model.set_normalizer(ch)
+    y = ss[0]["y"][:, 30:90]
+    a = model.to_mm(torch.tensor(y.T[None], dtype=torch.float32), torch.tensor([30]))
+    back = model.from_mm(a, torch.tensor([30]))[0].numpy().T
+    np.testing.assert_allclose(back[:R], y[:R], rtol=1e-4, atol=1e-4)

@@ -134,7 +134,7 @@ def train_from_sims(sims, cfg, run_dir, tr_idx, va_idx, api_scalers=None, verbos
     n_tas = n_pr = sims[0]["y"].shape[0] // 2
     # fitted on ALL sims, train and validation, as MISCH-MASCH does
     normalizer = Normalizer.fit([s["y"] for s in sims], [s["gmt"] for s in sims], n_tas, n_pr,
-                                cfg.crop.pr_transform)
+                                cfg.crop.pr_transform, per_month=cfg.crop.norm == "monthly")
     ds_tr = CropDataset(sims, normalizer, cfg, tr_idx, train=True)
     ds_va = CropDataset(sims, normalizer, cfg, va_idx, train=False) if va_idx else None
     if verbose:

@@ -144,7 +144,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--run_dir", required=True)
     p.add_argument("--checkpoint", default=None,
-                   help="None/'latest' = highest epoch checkpoint, 'model_out', or an epoch number")
+                   help="None/'latest' = highest epoch checkpoint, 'model_out', or an epoch number; "
+                        "scales_original_dit: None/'best' = best.pt, 'latest'/'last' = last.pt")
     p.add_argument("--raw_weights", action="store_true",
                    help="use the raw (non-EMA) weights of an epoch checkpoint")
     p.add_argument("--cluster", default="IIASA", choices=list(MODEL_PATHS))
@@ -176,7 +177,7 @@ def main():
     args = p.parse_args()
 
     ckpt = args.checkpoint
-    if ckpt not in (None, "latest", "model_out"):
+    if ckpt not in (None, "latest", "model_out", "best", "last"):
         ckpt = int(ckpt)
 
     # y_dim is needed to build the model; read it off the data first
@@ -230,7 +231,12 @@ def main():
           f"DiT {'residual' if model.dit_residual else 'full field'} | "
           f"pr head {'yes' if has_pr_head else 'no'}")
 
-    tag_ck = "latest" if ckpt in (None, "latest") else str(ckpt)
+    if is_original:
+        tag_ck = "last" if ckpt in ("latest", "last") else "best"
+    else:
+        tag_ck = "latest" if ckpt in (None, "latest") else str(ckpt)
+    if args.raw_weights:
+        tag_ck += "_raw"
     out_dir = args.out_dir or os.path.join(args.run_dir, f"eval_bias_{tag_ck}")
     os.makedirs(out_dir, exist_ok=True)
 
