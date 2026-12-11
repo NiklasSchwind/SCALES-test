@@ -180,3 +180,26 @@ def test_train_save_load_sample(tmp_path):
     assert out[0].shape == (1, 48, R) and torch.isfinite(out[0]).all()
     last = load_scales_original_dit_annual(str(tmp_path), R, device="cpu", checkpoint="last")[0]
     assert isinstance(last, type(model))
+
+
+def test_no_clock_switch():
+    """use_elapsed_time_feature=False and gmt_positional=False: a constant GMT
+    path gives the same encoding at every year (no clock); with positions on
+    it does not."""
+    from proto_scales.scales_original_dit.data import gmt_path_features, n_gmt_features
+    torch.manual_seed(0)
+    for positional in (True, False):
+        cfg = small_cfg()
+        cfg.model.use_elapsed_time_feature = False
+        cfg.model.gmt_positional = positional
+        assert n_gmt_features(cfg.model) == 8
+        assert gmt_path_features(np.zeros(20), 10, False).shape == (8,)
+        enc = build_model(cfg, R, R).net.gmt_encoder.eval()
+        Y = 30
+        g = torch.full((2, Y), 0.7)
+        end = torch.tensor([5, 25])
+        feats = torch.zeros(2, 8)
+        with torch.no_grad():
+            out = enc(g, end, feats)
+        same = torch.allclose(out[0], out[1], atol=1e-5)
+        assert same == (not positional)

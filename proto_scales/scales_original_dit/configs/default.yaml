@@ -47,6 +47,7 @@ model:
   gmt_heads: 4
   gmt_max_years: 2048
   use_elapsed_time_feature: true
+  gmt_positional: true
   cond_dim: 512
   n_esm: 1
 flow:

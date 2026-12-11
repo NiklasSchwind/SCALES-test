@@ -106,6 +106,10 @@ class ModelConfig:
     gmt_heads: int = 4
     gmt_max_years: int = 2048
     use_elapsed_time_feature: bool = True
+    #: sinusoidal year-index positions in the GMT history encoder (MISCH-MASCH:
+    #: on). Off, together with use_elapsed_time_feature off, the model gets no
+    #: explicit clock: the encoder is a causal Transformer over the GMT values only
+    gmt_positional: bool = True
     cond_dim: int = 512
     #: number of ESMs; set by train.py from data.esms (1 = one ESM)
     n_esm: int = 1
@@ -204,7 +208,7 @@ class Config:
             f"  denoiser    : d_model={m.d_model} depth={m.depth} heads={m.n_heads} "
             f"qk_norm={m.qk_norm} dropout={m.dropout:g}",
             f"  gmt encoder : d_model={m.gmt_d_model} depth={m.gmt_depth} heads={m.gmt_heads} "
-            f"elapsed_time={m.use_elapsed_time_feature}",
+            f"elapsed_time={m.use_elapsed_time_feature}, gmt_positional={m.gmt_positional}",
             f"  flow        : rectified flow, {self.flow.sample_steps} Euler steps",
             f"  training    : {t.max_steps} steps, batch {t.batch_size}, lr {t.lr:g}, "
             f"wd={t.weight_decay:g}, amp={t.amp}",

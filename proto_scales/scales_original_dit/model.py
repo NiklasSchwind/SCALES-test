@@ -180,7 +180,9 @@ class GMTEncoder(nn.Module):
         super().__init__()
         d = m.gmt_d_model
         self.in_proj = nn.Linear(1, d)
+        self.positional = getattr(m, "gmt_positional", True)
         self.register_buffer("pos", sinusoidal_positions(m.gmt_max_years, d), persistent=False)
+        # kept when off, so the parameter set (and the optimiser) is unchanged
         self.pos_proj = nn.Linear(d, d)
         self.blocks = nn.ModuleList([
             PlainBlock(d, m.gmt_heads, causal=True, qk_norm=m.qk_norm)
@@ -198,7 +200,9 @@ class GMTEncoder(nn.Module):
         B, Y = gmt.shape
         if Y > self.max_years:
             raise ValueError(f"GMT history of {Y} years exceeds gmt_max_years={self.max_years}")
-        h = self.in_proj(gmt.unsqueeze(-1)) + self.pos_proj(self.pos[:Y]).unsqueeze(0)
+        h = self.in_proj(gmt.unsqueeze(-1))
+        if self.positional:
+            h = h + self.pos_proj(self.pos[:Y]).unsqueeze(0)
         for blk in self.blocks:
             h = blk(h)
         h = self.norm(h)
