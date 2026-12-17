@@ -612,7 +612,7 @@ def _gridcell_stats(in_nc, var, out_nc, scenario, quantiles, by_esm, mem_gb,
     the concat file and writes, in the reference layout,
         {var}       ([esm,] quantile, year, lat, lon)
         {var}_mean  ([esm,] year, lat, lon)
-    with scalar coord fair_scenario. lon_180: lon in -180..180, ascending.
+    with the scenario in the global attributes. lon_180: lon in -180..180, ascending.
     """
     import netCDF4
 
@@ -651,8 +651,6 @@ def _gridcell_stats(in_nc, var, out_nc, scenario, quantiles, by_esm, mem_gb,
             nc.createVariable("year", "i8", ("year",))[:] = years
             nc.createVariable("lat", "f8", ("lat",))[:] = lat
             nc.createVariable("lon", "f8", ("lon",))[:] = lon
-            v = nc.createVariable("fair_scenario", str, ())
-            v[0] = str(scenario)
             if not by_esm:
                 v_nesm = nc.createVariable("n_esm", "i4", ("year",))
                 v_nesm.long_name = "number of ESMs pooled"
@@ -675,7 +673,6 @@ def _gridcell_stats(in_nc, var, out_nc, scenario, quantiles, by_esm, mem_gb,
                 v.setncatts(vattrs)
                 v.statistic = f"{what} over realisations" + ("" if by_esm else
                                                               " of all ESMs pooled")
-                v.coordinates = "fair_scenario"
 
             g = {k: a for k, a in ds.attrs.items() if k != "source_files"}
             g.update(attrs or {})
@@ -731,7 +728,6 @@ def gridcell_quantiles_by_esm(tas_nc, pr_nc, out_dir, scenario, model_name="SCAL
     realisations. Layout as the reference files, with a leading esm dim:
         tas       (esm, quantile, year, lat, lon)
         tas_mean  (esm, year, lat, lon)
-        fair_scenario  scalar coord
     Files: {out_dir}/{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc
     Years an ESM does not cover stay NaN.
     dtype    output dtype (float64 as the reference files).

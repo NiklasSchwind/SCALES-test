@@ -90,9 +90,8 @@ def check_gridcell_stats_files(by_esm_nc, across_nc, tol=1e-6, cdf_tol=0.02, yea
             f"lat {lat.min():g}..{lat.max():g}")
         add("grid: quantile levels ascending", bool(np.all(np.diff(q) > 0)),
             ", ".join(f"{x:g}" for x in q))
-        sb = B["fair_scenario"].values.item() if "fair_scenario" in B else None
-        sa = A["fair_scenario"].values.item() if "fair_scenario" in A else None
-        add("grid: same fair_scenario", sb == sa, f"{sb!r} / {sa!r}")
+        sb, sa = B.attrs.get("scenario"), A.attrs.get("scenario")
+        add("grid: same scenario attribute", sb == sa, f"{sb!r} / {sa!r}")
         if not same:
             return _report(rows, verbose)
 

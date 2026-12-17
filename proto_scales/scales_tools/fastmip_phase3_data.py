@@ -538,7 +538,6 @@ class FastMIPPhase3:
         (or ...-across-ESM.nc) with
             {var}       ([esm,] quantile, year|time, region)
             {var}_mean  ([esm,] year|time, region)
-            fair_scenario  scalar coord
         and, across ESMs, n_esm (year|time): the number of ESMs pooled. Where an
         ESM has no data (it ended early) it is left out of the pool; periods
         with no data at all are NaN. Returns {var: path}.
@@ -590,7 +589,6 @@ class FastMIPPhase3:
                  f"{var}_mean": (m_dims, m_val, {**v_attrs, "statistic": f"mean {how}"})},
                 coords=coords,
             )
-            ds_out = ds_out.assign_coords(fair_scenario=str(scenario_name))
             if by_esm and last_valid is not None:
                 ds_out = ds_out.assign_coords(last_valid_month=last_valid)
             if not by_esm:
@@ -612,3 +610,127 @@ class FastMIPPhase3:
             out[var] = out_nc
             print(f"Saved {var} {dict(ds_out[var].sizes)} -> {out_nc}", flush=True)
         return out
+
+    @staticmethod
+    def plot_region_quantiles(
+        files: dict,
+        region: str,
+        across_files: dict | None = None,
+        bands: Iterable[tuple] = ((0.01, 0.99), (0.05, 0.95), (0.17, 0.83), (0.33, 0.67)),
+        esm_band: tuple = (0.05, 0.95),
+        show_mean: bool = True,
+        years: tuple | None = None,
+        out_png: str | Path | None = None,
+    ):
+        """Plot the region_quantiles results for one region, one panel per variable.
+
+        files:         {var: path} of region_quantiles output, by-ESM or across-ESM
+                       (detected from the esm dim).
+          across-ESM:  fan chart: nested bands `bands` (lightest = widest), median
+                       (solid) and mean (dashed); grey background where not all
+                       ESMs are pooled (n_esm).
+          by-ESM:      per ESM the median (solid), mean (dotted) and the `esm_band`
+                       band; with `across_files` ({var: path} of the across-ESM
+                       results) the pooled median (black) and its `esm_band`
+                       (black dashed) are drawn on top.
+        Bands whose levels are not in the file are skipped with a warning.
+        years:         optional (first, last) year to show.
+        Returns (fig, axes).
+        """
+        import matplotlib.pyplot as plt
+        import xarray as xr
+
+        def load(path, var):
+            with xr.open_dataset(path, use_cftime=True) as ds:
+                if region not in ds["region"].values:
+                    raise KeyError(f"region {region!r} not in {path}; "
+                                   f"available: {list(ds['region'].values)}")
+                out = ds.sel(region=region).load()
+            tdim = "year" if "year" in out.dims else "time"
+            if tdim == "year":
+                t = out["year"].values.astype(float) + 0.5
+            else:
+                t = np.array([d.year + (d.month - 0.5) / 12 for d in out["time"].values])
+            if years is not None:
+                keep = np.where((t >= years[0]) & (t < years[1] + 1))[0]
+                out, t = out.isel({tdim: keep}), t[keep]
+            return out, t
+
+        def level(ds, var, qv):
+            qs = ds["quantile"].values
+            i = np.where(np.isclose(qs, qv))[0]
+            return None if not len(i) else ds[var].isel(quantile=int(i[0]))
+
+        def has(ds, var, lo, hi):
+            ok = level(ds, var, lo) is not None and level(ds, var, hi) is not None
+            if not ok:
+                warnings.warn(f"band p{100*lo:g}-p{100*hi:g} not in the file, skipped")
+            return ok
+
+        variables = list(files)
+        fig, axes = plt.subplots(len(variables), 1, figsize=(10, 3.8 * len(variables)),
+                                 sharex=True, squeeze=False)
+        axes = axes[:, 0]
+        kind = None
+        for ax, var in zip(axes, variables):
+            ds, t = load(files[var], var)
+            units = ds[var].attrs.get("units", "")
+            if "esm" not in ds[var].dims:                       # ---- across: fan chart
+                kind = "all ESMs pooled"
+                bl = [b for b in bands if has(ds, var, *b)]
+                bl = sorted(bl, key=lambda b: b[1] - b[0], reverse=True)
+                for i, (lo, hi) in enumerate(bl):
+                    ax.fill_between(t, level(ds, var, lo), level(ds, var, hi), lw=0,
+                                    color=plt.cm.Blues(0.25 + 0.55 * i / max(1, len(bl) - 1)),
+                                    label=f"p{100*lo:g}-p{100*hi:g}")
+                med = level(ds, var, 0.5)
+                if med is not None:
+                    ax.plot(t, med, color="navy", lw=1.8, label="median")
+                if show_mean:
+                    ax.plot(t, ds[f"{var}_mean"], color="k", lw=1.2, ls="--", label="mean")
+                if "n_esm" in ds:
+                    n = ds["n_esm"].values
+                    part = (n > 0) & (n < n.max())
+                    if part.any():
+                        ax.fill_between(t, 0, 1, where=part, transform=ax.get_xaxis_transform(),
+                                        color="0.85", alpha=0.6, step="mid", lw=0, zorder=0,
+                                        label=f"fewer ESMs (n_esm < {n.max()})")
+            else:                                               # ---- by ESM
+                kind = "per ESM"
+                esms = [str(e) for e in ds["esm"].values]
+                colors = plt.cm.tab10(np.arange(len(esms)) % 10)
+                ok_band = has(ds, var, *esm_band)
+                for e, c in zip(esms, colors):
+                    d = ds.sel(esm=e)
+                    med = level(d, var, 0.5)
+                    if ok_band:
+                        ax.fill_between(t, level(d, var, esm_band[0]), level(d, var, esm_band[1]),
+                                        color=c, alpha=0.15, lw=0)
+                    if med is not None:
+                        ax.plot(t, med, color=c, lw=1.6, label=f"{e} median")
+                    if show_mean:
+                        ax.plot(t, d[f"{var}_mean"], color=c, lw=1.0, ls=":")
+                if across_files is not None and var in across_files:
+                    a, ta = load(across_files[var], var)
+                    med = level(a, var, 0.5)
+                    if med is not None:
+                        ax.plot(ta, med, color="k", lw=2, label="all ESMs pooled, median")
+                    if has(a, var, *esm_band):
+                        for qv in esm_band:
+                            ax.plot(ta, level(a, var, qv), color="k", lw=1, ls="--")
+                if show_mean:
+                    ax.plot([], [], color="0.4", ls=":", label="mean (dotted)")
+                ax.plot([], [], color="0.4", lw=6, alpha=0.3,
+                        label=f"p{100*esm_band[0]:g}-p{100*esm_band[1]:g}"
+                              + (" (black dashed: pooled)" if across_files else ""))
+            ax.set_ylabel(f"{var} [{units}]" if units else var)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=8, ncol=2, loc="upper left")
+        scen = str(ds.attrs.get("scenario", ""))
+        axes[0].set_title(f"{region} {scen}: quantiles over realisations, {kind}".replace("  ", " "))
+        axes[-1].set_xlabel("year")
+        fig.tight_layout()
+        if out_png:
+            fig.savefig(out_png, dpi=150, bbox_inches="tight")
+            print(f"Saved -> {out_png}", flush=True)
+        return fig, axes
