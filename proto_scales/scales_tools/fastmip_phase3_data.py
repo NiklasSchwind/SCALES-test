@@ -325,3 +325,290 @@ class FastMIPPhase3:
                 written.append(out_nc)
                 print(f"Saved {esm}/{scenario} {tuple(ds.tas.shape)} -> {out_nc}", flush=True)
         return written
+
+    @staticmethod
+    def concat_esm_region_files(
+        files: dict,
+        scenario_name: str,
+        out_dir: str | Path,
+        variables: Iterable[str] = ("tas", "pr"),
+        annual: bool = True,
+    ) -> dict:
+        """Stack the per-ESM files of save_esm_scenario_netcdf for one scenario along esm.
+
+        annual=True (default): annual means of the monthly data (12 months, equal
+        weights, as the gridcell files), dims (esm, realisation, year, region) with
+        an int `year` coord. Only complete years (all 12 months) are kept; a year
+        in which an ESM runs out part-way is NaN for that ESM. annual=False keeps
+        the monthly cftime `time` axis.
+
+        files:          {esm: path} to {esm}_{scenario}_tas_pr_monthly.nc files.
+        scenario_name:  used in the file names and the `scenario` attribute.
+        out_dir:        destination folder (created).
+
+        Writes one file per variable,
+            out_dir/{var}_{scenario_name}_SCALES_region_selected-realisations.nc
+        with `var` (esm, realisation, year|time, region). The time axis is the union
+        over ESMs: periods an ESM does not cover are NaN; `last_valid_month` (esm)
+        records where each ESM ends. Regions must be identical (same order) in every file. If the ESMs
+        have different realisation names, the union is used (NaN where missing),
+        with a warning.
+        Returns {var: path}.
+        """
+        import xarray as xr
+
+        if not files:
+            raise ValueError("no files given")
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        esms = list(files)
+
+        # --- consistency checks on the coordinates
+        ref_regions, ref_real, last_valid, scen_attrs = None, None, [], set()
+        for esm in esms:
+            with xr.open_dataset(files[esm], use_cftime=True) as ds:
+                missing = [v for v in variables if v not in ds]
+                if missing:
+                    raise KeyError(f"{files[esm]} has no {missing}")
+                file_esm = ds["esm"].values.ravel()
+                if len(file_esm) != 1 or str(file_esm[0]) != str(esm):
+                    warnings.warn(f"{files[esm]}: esm coord {file_esm.tolist()} != key {esm!r}; "
+                                  f"using {esm!r}")
+                regions = ds["region"].values
+                if ref_regions is None:
+                    ref_regions, ref_real = regions, ds["realisation"].values
+                elif not np.array_equal(regions, ref_regions):
+                    raise ValueError(f"{esm}: regions differ from {esms[0]}")
+                elif not np.array_equal(ds["realisation"].values, ref_real):
+                    warnings.warn(f"{esm}: realisations differ from {esms[0]}; "
+                                  "union used, NaN where missing")
+                last_valid.append(str(ds.attrs.get("last_valid_month",
+                                                   str(ds["time"].values[-1])[:7])))
+                scen_attrs.add(str(ds.attrs.get("scenario", "")))
+        if len(scen_attrs - {""}) > 1:
+            warnings.warn(f"input files carry different scenario attributes: {sorted(scen_attrs)}")
+
+        out = {}
+        for var in variables:
+            parts = []
+            for esm in esms:
+                with xr.open_dataset(files[esm], use_cftime=True) as ds:
+                    da = ds[var]
+                    if "esm" in da.dims:
+                        da = da.isel(esm=0, drop=True)
+                    else:
+                        da = da.drop_vars("esm", errors="ignore")
+                    parts.append(da.load().expand_dims(esm=[str(esm)]))
+            da = xr.concat(parts, dim="esm", join="outer", fill_value=np.nan)
+            da = da.transpose("esm", "realisation", "time", "region").sortby("time")
+            da = da.reindex(region=ref_regions)                    # keep the input order
+            da.attrs = dict(parts[0].attrs)
+            if annual:
+                year = da["time"].dt.year
+                n = year.groupby(year).count()
+                full = n["year"].values[n.values == 12]
+                dropped = n["year"].values[n.values != 12]
+                if len(dropped):
+                    warnings.warn(f"{var}: incomplete years dropped (not 12 months): "
+                                  f"{dropped.tolist()}")
+                attrs = dict(da.attrs)
+                da = (da.groupby(year).mean("time", skipna=False)   # NaN month -> NaN year
+                        .sel(year=full).astype(da.dtype))
+                da["year"] = da["year"].astype(np.int64)
+                da = da.transpose("esm", "realisation", "year", "region")
+                da.attrs = {**attrs, "cell_methods": "time: mean (annual, 12 months)"}
+
+            ds_out = da.to_dataset(name=var)
+            ds_out = ds_out.assign_coords(last_valid_month=("esm", last_valid))
+            ds_out.attrs = {
+                "scenario": scenario_name,
+                "description": (f"SCALES {'annual' if annual else 'monthly'} emulator "
+                                "output — FastMIP GMT projections"),
+                "esms": ", ".join(map(str, esms)),
+                "source_files": "; ".join(str(Path(files[e]).resolve()) for e in esms),
+            }
+            out_nc = out_dir / f"{var}_{scenario_name}_SCALES_region_selected-realisations.nc"
+            ds_out.to_netcdf(out_nc)
+            out[var] = out_nc
+            print(f"Saved {var} {tuple(da.shape)} -> {out_nc}", flush=True)
+        return out
+
+    @staticmethod
+    def plot_region(
+        files: dict,
+        region: str,
+        band: tuple = (0.05, 0.95),
+        n_realisations: int = 0,
+        years: tuple | None = None,
+        out_png: str | Path | None = None,
+        seed: int = 0,
+    ):
+        """Inspect one region of the concat_esm_region_files outputs.
+
+        files:           {var: path}, e.g. the return value of concat_esm_region_files
+                         (annual or monthly files; tas and/or pr).
+        region:          region name, e.g. "WCE".
+        band:            realisation quantile band shaded per ESM.
+        n_realisations:  this many random realisations per ESM as faint lines.
+        years:           optional (first, last) year to show.
+
+        One panel per variable: per ESM the median over realisations and the band;
+        black dashed: median over all ESMs' realisations pooled. Legend gives the
+        last year with data per ESM. Returns (fig, axes).
+        """
+        import matplotlib.pyplot as plt
+        import xarray as xr
+
+        variables = list(files)
+        fig, axes = plt.subplots(len(variables), 1, figsize=(10, 3.6 * len(variables)),
+                                 sharex=True, squeeze=False)
+        axes = axes[:, 0]
+        rng = np.random.default_rng(seed)
+
+        for ax, var in zip(axes, variables):
+            with xr.open_dataset(files[var], use_cftime=True) as ds:
+                if region not in ds["region"].values:
+                    raise KeyError(f"region {region!r} not in {files[var]}; "
+                                   f"available: {list(ds['region'].values)}")
+                da = ds[var].sel(region=region).load()
+                units = da.attrs.get("units", "")
+            if "year" in da.dims:
+                tdim, t = "year", da["year"].values.astype(float) + 0.5
+            else:
+                tdim = "time"
+                t = np.array([d.year + (d.month - 0.5) / 12 for d in da["time"].values])
+            sel = np.ones(len(t), bool)
+            if years is not None:
+                sel = (t >= years[0]) & (t < years[1] + 1)
+            da, t = da.isel({tdim: np.where(sel)[0]}), t[sel]
+
+            esms = [str(e) for e in da["esm"].values]
+            colors = plt.cm.tab10(np.arange(len(esms)) % 10)
+            for e, c in zip(esms, colors):
+                x = da.sel(esm=e).transpose("realisation", tdim).values     # [M, T]
+                valid = ~np.isnan(x).all(axis=0)
+                if not valid.any():
+                    continue
+                if n_realisations:
+                    rows = np.where(~np.isnan(x).all(axis=1))[0]
+                    for r in rng.choice(rows, min(n_realisations, len(rows)), replace=False):
+                        ax.plot(t, x[r], color=c, lw=0.4, alpha=0.25)
+                lo, med, hi = np.nanquantile(x[:, valid], [band[0], 0.5, band[1]], axis=0)
+                ax.fill_between(t[valid], lo, hi, color=c, alpha=0.15, lw=0)
+                ax.plot(t[valid], med, color=c, lw=1.6,
+                        label=f"{e} (n={x.shape[0]}, to {int(np.floor(t[valid][-1]))})")
+            pooled = da.transpose("esm", "realisation", tdim).values.reshape(-1, len(t))
+            ok = ~np.isnan(pooled).all(axis=0)
+            if ok.any():
+                ax.plot(t[ok], np.nanmedian(pooled[:, ok], axis=0), "k--", lw=1.6,
+                        label="all ESMs pooled, median")
+            ax.set_ylabel(f"{var} [{units}]" if units else var)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=8, ncol=2)
+        axes[0].set_title(f"{region}: median and p{100*band[0]:g}-p{100*band[1]:g} "
+                          f"over realisations")
+        axes[-1].set_xlabel("year")
+        fig.tight_layout()
+        if out_png:
+            fig.savefig(out_png, dpi=150, bbox_inches="tight")
+            print(f"Saved -> {out_png}", flush=True)
+        return fig, axes
+
+    STAT_QUANTILES = (0.01, 0.025, 0.05, 0.10, 0.17, 0.33, 0.5,
+                      0.67, 0.83, 0.90, 0.95, 0.975, 0.99)
+
+    @staticmethod
+    def region_quantiles(
+        files: dict,
+        scenario_name: str,
+        out_dir: str | Path,
+        by_esm: bool = True,
+        quantiles: Iterable[float] = STAT_QUANTILES,
+    ) -> dict:
+        """Mean and quantiles over realisations of the concat_esm_region_files outputs.
+
+        files:      {var: path}, e.g. the return value of concat_esm_region_files.
+        by_esm:     True: statistics per ESM; False: over all realisations of all
+                    ESMs pooled (same number of realisations per ESM, so equal
+                    weights).
+        quantiles:  default 1, 2.5, 5, 10, 17, 33, 50 (median), 67, 83, 90, 95,
+                    97.5, 99 %.
+
+        Writes out_dir/{var}_{scenario_name}_SCALES_region_quantiles-by-ESM.nc
+        (or ...-across-ESM.nc) with
+            {var}       ([esm,] quantile, year|time, region)
+            {var}_mean  ([esm,] year|time, region)
+            fair_scenario  scalar coord
+        and, across ESMs, n_esm (year|time): the number of ESMs pooled. Where an
+        ESM has no data (it ended early) it is left out of the pool; periods
+        with no data at all are NaN. Returns {var: path}.
+        """
+        import xarray as xr
+
+        quantiles = np.asarray(list(quantiles), dtype=float)
+        if np.any(np.diff(quantiles) <= 0) or quantiles.min() < 0 or quantiles.max() > 1:
+            raise ValueError(f"quantiles must be ascending in [0, 1], got {quantiles}")
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        quantity = "quantiles-by-ESM" if by_esm else "quantiles-across-ESM"
+
+        out = {}
+        for var, path in files.items():
+            with xr.open_dataset(path, use_cftime=True) as ds:
+                da = ds[var].load()
+                g_attrs = dict(ds.attrs)
+                last_valid = ds["last_valid_month"] if "last_valid_month" in ds.coords else None
+                if last_valid is not None:
+                    last_valid = last_valid.load()
+            tdim = "year" if "year" in da.dims else "time"
+            da = da.transpose("esm", "realisation", tdim, "region")
+            v_attrs = dict(da.attrs)
+            x = da.values                                           # [E, M, T, R]
+            E, M, T, R = x.shape
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)     # all-NaN slices
+                if by_esm:
+                    q_val = np.nanquantile(x, quantiles, axis=1)    # [Q, E, T, R]
+                    q_val = np.moveaxis(q_val, 0, 1)                # [E, Q, T, R]
+                    m_val = np.nanmean(x, axis=1)                   # [E, T, R]
+                    lead = {"esm": da["esm"].values}
+                else:
+                    pooled = x.reshape(E * M, T, R)
+                    q_val = np.nanquantile(pooled, quantiles, axis=0)  # [Q, T, R]
+                    m_val = np.nanmean(pooled, axis=0)                 # [T, R]
+                    lead = {}
+                    n_esm = (~np.isnan(x).all(axis=(1, 3))).sum(axis=0)   # [T]
+
+            coords = {**lead, "quantile": quantiles, tdim: da[tdim].values,
+                      "region": da["region"].values}
+            q_dims = list(lead) + ["quantile", tdim, "region"]
+            m_dims = list(lead) + [tdim, "region"]
+            how = "over realisations" + ("" if by_esm else " of all ESMs pooled")
+            ds_out = xr.Dataset(
+                {var: (q_dims, q_val, {**v_attrs, "statistic": f"quantiles {how}"}),
+                 f"{var}_mean": (m_dims, m_val, {**v_attrs, "statistic": f"mean {how}"})},
+                coords=coords,
+            )
+            ds_out = ds_out.assign_coords(fair_scenario=str(scenario_name))
+            if by_esm and last_valid is not None:
+                ds_out = ds_out.assign_coords(last_valid_month=last_valid)
+            if not by_esm:
+                ds_out["n_esm"] = ((tdim,), n_esm.astype(np.int32),
+                                   {"long_name": "number of ESMs pooled"})
+                partial = np.where((n_esm > 0) & (n_esm < E))[0]
+                if len(partial):
+                    t = ds_out[tdim].values
+                    print(f"[warn] {var}: not all ESMs pooled in {len(partial)} steps "
+                          f"({t[partial[0]]} - {t[partial[-1]]}), see n_esm", flush=True)
+            if var == "pr" and "log" in str(v_attrs.get("long_name", "")).lower():
+                ds_out[f"{var}_mean"].attrs["note"] = "mean of the log ratio (geometric mean)"
+            ds_out.attrs = {**{k: a for k, a in g_attrs.items() if k != "source_files"},
+                            "scenario": str(scenario_name), "quantity": quantity,
+                            "source_file": str(Path(path).resolve())}
+
+            out_nc = out_dir / f"{var}_{scenario_name}_SCALES_region_{quantity}.nc"
+            ds_out.to_netcdf(out_nc)
+            out[var] = out_nc
+            print(f"Saved {var} {dict(ds_out[var].sizes)} -> {out_nc}", flush=True)
+        return out
