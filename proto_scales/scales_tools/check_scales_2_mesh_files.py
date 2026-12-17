@@ -1,0 +1,457 @@
+"""
+Checks for the final SCALES-MESH gridcell files of `run_scales_2_mesh`:
+
+    check_gridcell_stats_files   automatic consistency checks of the
+                                 quantiles-by-ESM / quantiles-across-ESM files
+    plot_gridcell_maps           maps of the mean and the quantile spread over a
+                                 late period, per ESM and across ESMs
+    plot_global_mean_vs_gsat     area-weighted global mean tas per ESM against
+                                 the GSAT trajectories that forced SCALES
+
+    from proto_scales.scales_tools.check_scales_2_mesh_files import *
+    df = check_gridcell_stats_files(by_esm_tas_nc, across_tas_nc)
+    plot_gridcell_maps(by_esm_tas_nc, across_tas_nc, period=(2081, 2100), out_png="tas_maps.png")
+    gsat, times, members = fm.get_gsat(scenario, climate_model, calibration)
+    plot_global_mean_vs_gsat(by_esm_tas_nc, gsat, times["year"].values, out_png="gmt.png")
+"""
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+
+def _stat_var(ds):
+    """Name of the quantile variable (the one with a `quantile` dim) in a stats file."""
+    names = [v for v in ds.data_vars if "quantile" in ds[v].dims]
+    if len(names) != 1:
+        raise ValueError(f"expected one variable with a quantile dim, got {names}")
+    return names[0]
+
+
+# ── 4. automatic checks ──────────────────────────────────────────────────────
+
+def check_gridcell_stats_files(by_esm_nc, across_nc, tol=1e-6, cdf_tol=0.02, year_chunk=10,
+                               verbose=True):
+    """
+    Consistency checks of a quantiles-by-ESM and a quantiles-across-ESM file of
+    the same variable and scenario (every grid cell and year, streamed).
+
+    Checks
+      grid            same year/quantile/lat/lon in both files; lon -180..180 and
+                      lat ascending; quantile levels ascending
+      nan_pattern     per ESM and year the field is all finite or all NaN, and the
+                      NaN years are a tail (an ESM that ends early), not gaps
+      n_esm           across file's n_esm equals the ESMs with data in that year;
+                      across file is NaN exactly where n_esm == 0
+      monotonic       quantiles non-decreasing along `quantile` (both files)
+      mean_in_range   mean within [lowest, highest] quantile (WARN only: possible
+                      for very skewed cells, but should be very rare)
+      pooled_mean     across mean == mean over ESMs of the by-ESM means (exact for
+                      equal realisations per ESM)
+      pooled_quant    the across quantiles are those of the pooled ESMs: at the
+                      across value x_k of level q_k, the mean over ESMs of each
+                      ESM's CDF (interpolated from its by-ESM quantiles) should be
+                      q_k. Reports the mean |error| in probability, worst interior
+                      level (the first and last level are skipped: the CDF is
+                      clipped there); FAIL above `cdf_tol`.
+
+    Returns a DataFrame (check, status PASS/WARN/FAIL, detail) and prints it.
+    """
+    rows = []
+
+    def add(check, ok, detail, warn_only=False):
+        rows.append({"check": check,
+                     "status": "PASS" if ok else ("WARN" if warn_only else "FAIL"),
+                     "detail": detail})
+
+    with xr.open_dataset(by_esm_nc) as B, xr.open_dataset(across_nc) as A:
+        var = _stat_var(B)
+        if _stat_var(A) != var:
+            raise ValueError(f"variables differ: {var} vs {_stat_var(A)}")
+        vm = f"{var}_mean"
+        bq_da = B[var].transpose("esm", "quantile", "year", "lat", "lon")
+        bm_da = B[vm].transpose("esm", "year", "lat", "lon")
+        aq_da = A[var].transpose("quantile", "year", "lat", "lon")
+        am_da = A[vm].transpose("year", "lat", "lon")
+        esms = [str(e) for e in B["esm"].values]
+        years = B["year"].values
+        q = B["quantile"].values
+        E, Y = len(esms), len(years)
+
+        # --- grid
+        same = all(np.array_equal(B[c].values, A[c].values)
+                   for c in ("year", "quantile", "lat", "lon"))
+        lon, lat = B["lon"].values, B["lat"].values
+        add("grid: same coords in both files", same, "year, quantile, lat, lon")
+        add("grid: lon -180..180 ascending",
+            bool(lon.min() >= -180 and lon.max() <= 180 and np.all(np.diff(lon) > 0)),
+            f"lon {lon.min():g}..{lon.max():g}")
+        add("grid: lat ascending", bool(np.all(np.diff(lat) > 0)),
+            f"lat {lat.min():g}..{lat.max():g}")
+        add("grid: quantile levels ascending", bool(np.all(np.diff(q) > 0)),
+            ", ".join(f"{x:g}" for x in q))
+        sb = B["fair_scenario"].values.item() if "fair_scenario" in B else None
+        sa = A["fair_scenario"].values.item() if "fair_scenario" in A else None
+        add("grid: same fair_scenario", sb == sa, f"{sb!r} / {sa!r}")
+        if not same:
+            return _report(rows, verbose)
+
+        n_esm_file = A["n_esm"].values if "n_esm" in A else None
+        state = np.zeros((E, Y), dtype=int)        # 0 finite, 1 all NaN, 2 partial NaN
+        across_bad_nan = []
+        n_esm_bad = []
+        nonmono_b = nonmono_a = 0
+        mean_out_b = mean_out_a = 0
+        n_cells_b = n_cells_a = 0
+        pooled_mean_err = 0.0
+        cdf_err_sum = np.zeros(max(len(q) - 2, 0))
+        n_cdf = 0
+
+        for y0 in range(0, Y, year_chunk):
+            y1 = min(Y, y0 + year_chunk)
+            bq = bq_da.isel(year=slice(y0, y1)).values           # [E, Q, y, H, W]
+            bm = bm_da.isel(year=slice(y0, y1)).values           # [E, y, H, W]
+            aq = aq_da.isel(year=slice(y0, y1)).values           # [Q, y, H, W]
+            am = am_da.isel(year=slice(y0, y1)).values           # [y, H, W]
+
+            for k in range(y1 - y0):
+                yi = y0 + k
+                ok = []
+                for e in range(E):
+                    nan_q, nan_m = np.isnan(bq[e, :, k]), np.isnan(bm[e, k])
+                    if nan_q.all() and nan_m.all():
+                        state[e, yi] = 1
+                    elif nan_q.any() or nan_m.any():
+                        state[e, yi] = 2
+                    else:
+                        ok.append(e)
+                        nonmono_b += int((np.diff(bq[e, :, k], axis=0) < -tol).sum())
+                        mean_out_b += int(((bm[e, k] < bq[e, 0, k] - tol)
+                                           | (bm[e, k] > bq[e, -1, k] + tol)).sum())
+                        n_cells_b += bm[e, k].size
+
+                if n_esm_file is not None and int(n_esm_file[yi]) != len(ok):
+                    n_esm_bad.append(int(years[yi]))
+                a_nan = np.isnan(aq[:, k]).all() and np.isnan(am[k]).all()
+                a_fin = np.isfinite(aq[:, k]).all() and np.isfinite(am[k]).all()
+                if (not ok and not a_nan) or (ok and not a_fin):
+                    across_bad_nan.append(int(years[yi]))
+                if not ok or not a_fin:
+                    continue
+
+                nonmono_a += int((np.diff(aq[:, k], axis=0) < -tol).sum())
+                mean_out_a += int(((am[k] < aq[0, k] - tol) | (am[k] > aq[-1, k] + tol)).sum())
+                n_cells_a += am[k].size
+                scale = max(1.0, float(np.abs(am[k]).max()))
+                pooled_mean_err = max(pooled_mean_err, float(
+                    np.abs(am[k] - bm[ok, k].mean(axis=0)).max()) / scale)
+                if len(q) >= 3:
+                    F = _mixture_cdf(bq[ok, :, k], aq[1:-1, k], q)  # [Q-2, H, W]
+                    cdf_err_sum += np.abs(F - q[1:-1, None, None]).sum(axis=(1, 2))
+                    n_cdf += F[0].size
+
+        # --- NaN pattern
+        partial = [(esms[e], int(years[i])) for e, i in zip(*np.where(state == 2))]
+        add("nan_pattern: no partially-NaN fields", not partial,
+            f"{len(partial)} (esm, year) fields" + (f", e.g. {partial[:3]}" if partial else ""))
+        gaps, ends = [], []
+        for e in range(E):
+            nan_years = np.where(state[e] == 1)[0]
+            if len(nan_years) and not np.array_equal(nan_years, np.arange(nan_years[0], Y)):
+                gaps.append(esms[e])
+            last = np.where(state[e] == 0)[0]
+            ends.append(f"{esms[e]} {int(years[last[-1]]) if len(last) else 'none'}")
+        add("nan_pattern: NaN years only at the end", not gaps,
+            "last year with data: " + ", ".join(ends) + (f"; gaps in {gaps}" if gaps else ""))
+
+        # --- across vs by-ESM
+        if n_esm_file is not None:
+            add("n_esm: matches ESMs with data", not n_esm_bad,
+                f"{len(n_esm_bad)} years differ" + (f", e.g. {n_esm_bad[:5]}" if n_esm_bad else ""))
+        else:
+            add("n_esm: present in across file", False, "no n_esm variable", warn_only=True)
+        add("n_esm: across NaN exactly where no ESM", not across_bad_nan,
+            f"{len(across_bad_nan)} years" + (f", e.g. {across_bad_nan[:5]}" if across_bad_nan else ""))
+
+        # --- statistics
+        add("monotonic: by-ESM quantiles", nonmono_b == 0, f"{nonmono_b} decreasing steps")
+        add("monotonic: across quantiles", nonmono_a == 0, f"{nonmono_a} decreasing steps")
+        add("mean_in_range: by-ESM", mean_out_b == 0,
+            f"{mean_out_b} of {n_cells_b} cells outside [p{100*q[0]:g}, p{100*q[-1]:g}]",
+            warn_only=True)
+        add("mean_in_range: across", mean_out_a == 0,
+            f"{mean_out_a} of {n_cells_a} cells outside [p{100*q[0]:g}, p{100*q[-1]:g}]",
+            warn_only=True)
+        add("pooled_mean: across = mean of by-ESM means", pooled_mean_err < 1e-5,
+            f"max relative error {pooled_mean_err:.2e}")
+        if n_cdf:
+            err = cdf_err_sum / n_cdf
+            w = int(np.argmax(err))
+            add("pooled_quant: across = quantiles of pooled ESMs", err[w] < cdf_tol,
+                f"mean |CDF error| worst at q={q[1 + w]:g}: {err[w]:.4f} "
+                f"(all interior levels: {', '.join(f'{x:.3f}' for x in err)})")
+
+    return _report(rows, verbose)
+
+
+def _mixture_cdf(bq, x, q):
+    """Mean over ESMs of each ESM's CDF at x, piecewise linear between its quantiles.
+
+    bq [E, Q, H, W] by-ESM quantiles at levels q; x [K, H, W] -> [K, H, W],
+    clipped to [q[0], q[-1]] outside the quantile range.
+    """
+    E, Q = bq.shape[:2]
+    out = np.empty(x.shape, dtype=float)
+    qq = np.asarray(q, dtype=float)
+    for i in range(x.shape[0]):
+        xi = x[i][None]                                              # [1, H, W]
+        j = (bq <= xi[:, None]).sum(axis=1)                          # [E, H, W] in 0..Q
+        jl, jh = np.clip(j - 1, 0, Q - 1), np.clip(j, 0, Q - 1)
+        lo = np.take_along_axis(bq, jl[:, None], axis=1)[:, 0]
+        hi = np.take_along_axis(bq, jh[:, None], axis=1)[:, 0]
+        frac = np.where(hi > lo, (xi - lo) / np.where(hi > lo, hi - lo, 1.0), 0.0)
+        F = qq[jl] + np.clip(frac, 0.0, 1.0) * (qq[jh] - qq[jl])
+        out[i] = F.mean(axis=0)
+    return out
+
+
+def _report(rows, verbose):
+    df = pd.DataFrame(rows)
+    if verbose:
+        with pd.option_context("display.max_colwidth", 120, "display.width", 200):
+            print(df.to_string(index=False))
+        n = df["status"].value_counts()
+        print(f"\n{n.get('PASS', 0)} PASS, {n.get('WARN', 0)} WARN, {n.get('FAIL', 0)} FAIL")
+    return df
+
+
+# ── 1. maps ──────────────────────────────────────────────────────────────────
+
+def _period_mean(da, years):
+    sel = da.sel(year=da["year"][(da["year"] >= years[0]) & (da["year"] <= years[1])])
+    n = sel.notnull().any([d for d in sel.dims if d in ("lat", "lon")]).sum("year")
+    return sel.mean("year", skipna=True), n
+
+
+def plot_gridcell_maps(by_esm_nc, across_nc, period=(2081, 2100), spread=(0.05, 0.95),
+                       ref_nc=None, out_png=None, coastlines=True, robust=98):
+    """
+    Maps of the mean and the quantile spread over `period`, one column per ESM
+    and one for all ESMs pooled.
+
+    Rows: mean; spread p{hi} - p{lo}; and, if `ref_nc` (a reference file in the
+    quantiles-across-ESM layout) is given, the reference mean and ours minus it.
+    tas in K. pr shown as % change of the ratio to the baseline: mean
+    100 (exp(mean log ratio) - 1) (geometric mean), spread 100 (exp(p_hi) - exp(p_lo)).
+    ESMs without data in part of the period are averaged over the years they
+    have (n years in the title).
+    coastlines  draw coastlines (needs cartopy and Natural Earth data; plain
+                axes without cartopy).
+    robust      colour limits from this percentile of |values|.
+    Returns the figure.
+    """
+    import matplotlib.pyplot as plt
+    try:
+        import cartopy.crs as ccrs
+    except ImportError:
+        ccrs = None
+
+    with xr.open_dataset(by_esm_nc) as B, xr.open_dataset(across_nc) as A:
+        var = _stat_var(B)
+        lo, hi = spread
+        cols = [str(e) for e in B["esm"].values] + ["all ESMs"]
+        means, spreads, nyrs = [], [], []
+        for src, idx in [(B, {"esm": e}) for e in range(B.sizes["esm"])] + [(A, {})]:
+            m, n = _period_mean(src[f"{var}_mean"].isel(idx).load(), period)
+            q = src[var].isel(idx).sel(quantile=[lo, hi], method="nearest").load()
+            qm, _ = _period_mean(q, period)
+            means.append(m)
+            spreads.append(qm.isel(quantile=1) - qm.isel(quantile=0) if var == "tas" else
+                           np.exp(qm.isel(quantile=1)) - np.exp(qm.isel(quantile=0)))
+            nyrs.append(int(n))
+        q_lo = float(A["quantile"].sel(quantile=lo, method="nearest"))
+        q_hi = float(A["quantile"].sel(quantile=hi, method="nearest"))
+
+        ref_m = None
+        if ref_nc is not None:
+            with xr.open_dataset(ref_nc) as R:
+                ref_m, _ = _period_mean(R[f"{var}_mean"].load(), period)
+            if float(ref_m["lon"].max()) > 180:
+                ref_m = ref_m.assign_coords(lon=((ref_m["lon"] + 180) % 360) - 180).sortby("lon")
+            ref_m, ours = xr.align(ref_m, means[-1], join="inner")
+            if ref_m.size == 0:
+                raise ValueError("reference grid does not overlap the SCALES-MESH grid")
+
+    if var == "pr":
+        to_plot = lambda x: 100.0 * (np.exp(x) - 1.0)          # noqa: E731
+        means = [to_plot(m) for m in means]
+        spreads = [100.0 * s for s in spreads]
+        unit_m, unit_s, cmap_m = "% change (geometric mean)", "% points", "BrBG"
+        if ref_m is not None:
+            ref_m, ours = to_plot(ref_m), to_plot(ours)
+    else:
+        unit_m, unit_s, cmap_m = "K", "K", "RdBu_r"
+
+    if ccrs is not None and coastlines:
+        # cartopy downloads Natural Earth on first use, at draw time; fails offline
+        try:
+            from cartopy.io import shapereader
+            shapereader.natural_earth(resolution="110m", category="physical", name="coastline")
+        except Exception as err:                               # noqa: BLE001
+            print(f"[warn] no coastlines ({type(err).__name__}: {err})", flush=True)
+            coastlines = False
+
+    n_rows = 2 + (ref_m is not None)
+    sub_kw = {"projection": ccrs.Robinson()} if ccrs is not None else {}
+    fig, axes = plt.subplots(n_rows, len(cols), figsize=(3.6 * len(cols), 2.3 * n_rows + 0.6),
+                             subplot_kw=sub_kw, squeeze=False)
+
+    def draw(ax, da, vmin, vmax, cmap, title):
+        kw = dict(vmin=vmin, vmax=vmax, cmap=cmap, shading="auto")
+        if ccrs is not None:
+            kw["transform"] = ccrs.PlateCarree()
+            ax.set_global()
+            if coastlines:
+                ax.coastlines(lw=0.4)
+        else:
+            ax.set_aspect("equal")
+        im = ax.pcolormesh(da["lon"].values, da["lat"].values, da.values, **kw)
+        ax.set_title(title, fontsize=9)
+        return im
+
+    def lim(arrs):
+        v = np.concatenate([np.abs(np.asarray(a)).ravel() for a in arrs])
+        v = v[np.isfinite(v)]
+        return float(np.percentile(v, robust)) if v.size else 1.0
+
+    vm = lim(means)
+    vs = lim(spreads)
+    # diverging scale around 0 only if there are negative values (e.g. no tas cooling)
+    has_neg = any(float(np.nanmin(np.asarray(m))) < 0 for m in means if np.isfinite(m).any())
+    vm_lo = -vm if has_neg else 0.0
+    if not has_neg and var == "tas":
+        cmap_m = "Reds"
+    for j, c in enumerate(cols):
+        t = f"{c} (n={nyrs[j]} yr)" if nyrs[j] != period[1] - period[0] + 1 else c
+        im_m = draw(axes[0, j], means[j], vm_lo, vm, cmap_m, f"{t}\nmean")
+        im_s = draw(axes[1, j], spreads[j], 0, vs, "viridis",
+                    f"p{100*q_hi:g} - p{100*q_lo:g}")
+    fig.colorbar(im_m, ax=axes[0].tolist(), shrink=0.8, label=f"{var} {unit_m}")
+    fig.colorbar(im_s, ax=axes[1].tolist(), shrink=0.8, label=f"{var} spread {unit_s}")
+
+    if ref_m is not None:
+        diff = ours - ref_m
+        vd = lim([diff])
+        im_r = draw(axes[2, 0], ref_m, vm_lo, vm, cmap_m, "reference mean")
+        im_d = draw(axes[2, 1], diff, -vd, vd, "RdBu_r" if var == "tas" else "BrBG",
+                    "all ESMs - reference")
+        for ax in axes[2, 2:]:
+            ax.set_visible(False)
+        fig.colorbar(im_d, ax=axes[2].tolist(), shrink=0.8, label=f"difference {unit_m}")
+
+    fig.suptitle(f"{var}, {period[0]}-{period[1]} mean", fontsize=11)
+    if out_png:
+        fig.savefig(out_png, dpi=150, bbox_inches="tight")
+        print(f"Saved -> {out_png}", flush=True)
+    return fig
+
+
+# ── 3. global mean vs GSAT ───────────────────────────────────────────────────
+
+def global_mean(da):
+    """Area-weighted (cos lat) global mean over lat/lon of a regular-grid field."""
+    w = np.cos(np.deg2rad(da["lat"]))
+    return da.weighted(w).mean(("lat", "lon"))
+
+
+def plot_global_mean_vs_gsat(by_esm_nc, gsat, gsat_years, gsat_members=None, realisations=None,
+                             gsat_baseline=None, band=(0.05, 0.95), out_png=None):
+    """
+    Area-weighted global mean of tas_mean per ESM against the GSAT that forced SCALES.
+
+    by_esm_nc     tas quantiles-by-ESM file. Its tas_mean is the mean over
+                  realisations, so its global mean is the realisation mean of the
+                  global means (both are linear), and should follow the GSAT mean.
+    gsat          [T, M] GSAT (e.g. from FastMIPPhase3.get_gsat; monthly with the
+                  annual value repeated is fine, annual means are taken).
+    gsat_years    year of each of the T rows (e.g. times["year"].values).
+    gsat_members, realisations
+                  optional: the M member names of gsat and the realisation names
+                  in the SCALES files (concat file's `realisation` coord); gsat is
+                  then cut to those realisations, so both sides average the same
+                  members.
+    gsat_baseline optional (y0, y1): subtract the GSAT mean over these years
+                  (e.g. (1850, 1900), the baseline of the tas anomalies) if the
+                  GSAT is not already relative to it.
+    band          GSAT member quantile band to shade.
+
+    Top: GSAT mean and band, global mean per ESM. Bottom: global mean - GSAT mean
+    per ESM. Returns (fig, DataFrame of annual global means, GSAT mean and the
+    differences).
+    """
+    import matplotlib.pyplot as plt
+
+    gsat = np.asarray(gsat, dtype=float)
+    if gsat.ndim == 1:
+        gsat = gsat[:, None]
+    gsat_years = np.asarray(gsat_years).astype(int)
+    if len(gsat_years) != gsat.shape[0]:
+        raise ValueError(f"{len(gsat_years)} years for {gsat.shape[0]} GSAT rows")
+    if realisations is not None:
+        if gsat_members is None:
+            raise ValueError("realisations given: pass gsat_members too")
+        pos = {str(m): i for i, m in enumerate(gsat_members)}
+        missing = [str(r) for r in realisations if str(r) not in pos]
+        if missing:
+            raise KeyError(f"{len(missing)} realisations not in gsat_members, e.g. {missing[:3]}")
+        gsat = gsat[:, [pos[str(r)] for r in realisations]]
+
+    g = pd.DataFrame(gsat).groupby(gsat_years).mean()              # [Y, M] annual
+    if gsat_baseline is not None:
+        b = g.loc[gsat_baseline[0]:gsat_baseline[1]]
+        if b.empty:
+            raise ValueError(f"no GSAT years in baseline {gsat_baseline}")
+        g = g - b.mean(axis=0)
+    g_mean = g.mean(axis=1)
+    g_lo, g_hi = g.quantile(band[0], axis=1), g.quantile(band[1], axis=1)
+
+    with xr.open_dataset(by_esm_nc) as B:
+        if "tas_mean" not in B:
+            raise KeyError(f"{by_esm_nc} has no tas_mean")
+        gm = global_mean(B["tas_mean"].load())                    # [esm, year]
+        esms = [str(e) for e in B["esm"].values]
+        years = B["year"].values.astype(int)
+
+    df = pd.DataFrame({"year": years}).set_index("year")
+    df["gsat_mean"] = g_mean.reindex(years).values
+    for i, e in enumerate(esms):
+        df[e] = gm.isel(esm=i).values
+        df[f"{e}-gsat"] = df[e] - df["gsat_mean"]
+
+    fig, (ax0, ax1) = plt.subplots(2, 1, figsize=(10, 7), sharex=True,
+                                   gridspec_kw={"height_ratios": [2, 1]})
+    yr = g.index.values
+    sel = (yr >= years.min()) & (yr <= years.max())
+    ax0.fill_between(yr[sel], g_lo.values[sel], g_hi.values[sel], color="0.8",
+                     label=f"GSAT p{100*band[0]:g}-p{100*band[1]:g} ({g.shape[1]} members)")
+    ax0.plot(yr[sel], g_mean.values[sel], color="k", lw=2.5, label="GSAT mean (forcing)")
+    colors = plt.cm.tab10(np.arange(len(esms)) % 10)
+    for e, c in zip(esms, colors):
+        ax0.plot(years, df[e], color=c, lw=1.3, label=f"{e} global mean tas")
+        d = df[f"{e}-gsat"]
+        ax1.plot(years, d, color=c, lw=1.3,
+                 label=f"{e}: mean {np.nanmean(d):+.2f} K, max |.| {np.nanmax(np.abs(d)):.2f} K")
+    ax1.axhline(0, color="k", lw=0.8)
+    ax0.set_ylabel("K")
+    ax1.set_ylabel("global mean - GSAT [K]")
+    ax1.set_xlabel("year")
+    ax0.set_title("Global mean of tas_mean (cos-lat weighted) vs forcing GSAT")
+    ax0.legend(fontsize=8)
+    ax1.legend(fontsize=7, ncol=2)
+    for ax in (ax0, ax1):
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    if out_png:
+        fig.savefig(out_png, dpi=150, bbox_inches="tight")
+        print(f"Saved -> {out_png}", flush=True)
+    return fig, df

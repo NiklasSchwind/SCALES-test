@@ -472,3 +472,298 @@ def mesh_to_annual_anomaly_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
         ds.to_netcdf(path, encoding=enc)
         print(f"Saved -> {path}", flush=True)
     return out_tas_nc, out_pr_nc
+
+def concat_esm_annual_files(tas_files, pr_files, out_dir, scenario,
+                            model_name="SCALES-MESH", aggregation="gridcell",
+                            quantity="selected-realisations", member_chunk=16,
+                            lon_180=True, zlib=False, attrs=None):
+    """
+    Stack the per-ESM outputs of `mesh_to_annual_anomaly_files` for one scenario
+    along a new leading `esm` dimension.
+
+    tas_files, pr_files  {esm: path} to the tas / pr files of each ESM (same keys).
+    out_dir              destination folder (created). Files are named
+                         {var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc
+    scenario             scenario name, used in the file names and attributes.
+    member_chunk         realisations copied at a time (memory: one ESM file of
+                         841 members is ~16 GB, so data is streamed, never stacked
+                         in memory).
+    lon_180              write lon as -180..180, ascending, with the data reordered
+                         to match (as the quantile files); False keeps the input lon.
+    zlib                 compress the output.
+    attrs                extra global attributes.
+
+    Output: variable `tas` / `pr` with dims (esm, realisation, year, lat, lon).
+    The year axis is the union over ESMs; years an ESM does not cover are NaN.
+    Realisations must be the same in every ESM, and so must the lat/lon grid.
+    Returns (out_tas_nc, out_pr_nc).
+    """
+    import netCDF4
+
+    if set(tas_files) != set(pr_files):
+        raise ValueError(f"ESMs differ: tas {sorted(tas_files)} vs pr {sorted(pr_files)}")
+    esms = list(tas_files)
+    if not esms:
+        raise ValueError("no ESM files given")
+    os.makedirs(out_dir, exist_ok=True)
+
+    out_paths = {}
+    for var, files in (("tas", tas_files), ("pr", pr_files)):
+        out_nc = os.path.join(
+            out_dir, f"{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc")
+
+        # --- check consistency, build the common year axis (lazy opens)
+        ref, years = None, set()
+        for esm in esms:
+            with xr.open_dataset(files[esm]) as ds:
+                if var not in ds:
+                    raise KeyError(f"{files[esm]} has no variable '{var}'")
+                da = ds[var]
+                if da.dims != ("realisation", "year", "lat", "lon"):
+                    raise ValueError(f"{files[esm]}:{var} dims {da.dims}, expected "
+                                     "(realisation, year, lat, lon)")
+                if ref is None:
+                    ref = dict(real=ds["realisation"].values, lat=ds["lat"].values,
+                               lon=ds["lon"].values, dtype=da.dtype,
+                               var_attrs=dict(da.attrs), attrs=dict(ds.attrs))
+                else:
+                    if not np.array_equal(ds["realisation"].values, ref["real"]):
+                        raise ValueError(f"{esm}: realisations differ from {esms[0]}")
+                    if not (np.allclose(ds["lat"].values, ref["lat"])
+                            and np.allclose(ds["lon"].values, ref["lon"])):
+                        raise ValueError(f"{esm}: lat/lon grid differs from {esms[0]}")
+                years.update(ds["year"].values.tolist())
+        years = np.array(sorted(years), dtype=np.int64)
+        year_pos = {y: i for i, y in enumerate(years.tolist())}
+        M, H, W = len(ref["real"]), len(ref["lat"]), len(ref["lon"])
+        lon_out, lon_order = ref["lon"], np.arange(W)
+        if lon_180:
+            lon_out = ((ref["lon"] + 180.0) % 360.0) - 180.0
+            lon_order = np.argsort(lon_out, kind="stable")
+            lon_out = lon_out[lon_order]
+
+        # --- create the output file
+        with netCDF4.Dataset(out_nc, "w", format="NETCDF4") as nc:
+            nc.createDimension("esm", len(esms))
+            nc.createDimension("realisation", M)
+            nc.createDimension("year", len(years))
+            nc.createDimension("lat", H)
+            nc.createDimension("lon", W)
+            v = nc.createVariable("esm", str, ("esm",))
+            for i, e in enumerate(esms):
+                v[i] = str(e)
+            v = nc.createVariable("realisation", str, ("realisation",))
+            for i, r in enumerate(ref["real"]):
+                v[i] = str(r)
+            nc.createVariable("year", "i8", ("year",))[:] = years
+            nc.createVariable("lat", "f8", ("lat",))[:] = ref["lat"]
+            nc.createVariable("lon", "f8", ("lon",))[:] = lon_out
+
+            out = nc.createVariable(var, ref["dtype"], ("esm", "realisation", "year", "lat", "lon"),
+                                    zlib=zlib, complevel=1 if zlib else None,
+                                    fill_value=np.nan,
+                                    # one year x member_chunk realisations per chunk:
+                                    # whole-chunk writes here, cheap per-year reads
+                                    # across realisations for the quantiles
+                                    chunksizes=(1, min(member_chunk, M), 1, H, W))
+            out.setncatts({k: v for k, v in ref["var_attrs"].items() if k != "_FillValue"})
+            g = {k: v for k, v in ref["attrs"].items()
+                 if k not in ("esm", "scenario", "baseline_file")}
+            g.update(attrs or {})
+            g.update(scenario=scenario, model=model_name, aggregation=aggregation,
+                     quantity=quantity, esms=", ".join(map(str, esms)),
+                     source_files="; ".join(os.path.abspath(files[e]) for e in esms))
+            nc.setncatts({k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
+                          for k, v in g.items()})
+
+            # --- stream each ESM in
+            for i, esm in enumerate(esms):
+                with xr.open_dataset(files[esm]) as ds:
+                    da = ds[var]
+                    pos = np.array([year_pos[y] for y in ds["year"].values.tolist()])
+                    contiguous = np.array_equal(pos, np.arange(pos[0], pos[0] + len(pos)))
+                    for m0 in range(0, M, member_chunk):
+                        m1 = min(M, m0 + member_chunk)
+                        block = da.isel(realisation=slice(m0, m1)).values[..., lon_order]
+                        if contiguous:
+                            out[i, m0:m1, pos[0]:pos[0] + len(pos)] = block
+                        else:
+                            for k, p in enumerate(pos):
+                                out[i, m0:m1, p] = block[:, k]
+                    missing = len(years) - len(pos)
+                print(f"  {var} {esm}: {da.shape}"
+                      + (f", {missing} years NaN" if missing else ""), flush=True)
+        print(f"Saved -> {out_nc}", flush=True)
+        out_paths[var] = out_nc
+    return out_paths["tas"], out_paths["pr"]
+
+
+
+
+# ── Gridcell statistics over realisations ────────────────────────────────────
+STAT_QUANTILES = (0.01, 0.025, 0.05, 0.10, 0.17, 0.33, 0.5,
+                  0.67, 0.83, 0.90, 0.95, 0.975, 0.99)
+
+
+def _gridcell_stats(in_nc, var, out_nc, scenario, quantiles, by_esm, mem_gb,
+                    dtype, lon_180, zlib, attrs):
+    """
+    Shared core of gridcell_quantiles_by_esm / _across_esm. Streams year blocks of
+    the concat file and writes, in the reference layout,
+        {var}       ([esm,] quantile, year, lat, lon)
+        {var}_mean  ([esm,] year, lat, lon)
+    with scalar coord fair_scenario. lon_180: lon in -180..180, ascending.
+    """
+    import netCDF4
+
+    quantiles = np.asarray(quantiles, dtype=float)
+    with xr.open_dataset(in_nc) as ds:
+        da = ds[var].transpose("esm", "realisation", "year", "lat", "lon")
+        E, M, Y, H, W = da.shape
+        esms = [str(e) for e in ds["esm"].values]
+        years = ds["year"].values
+        lat = ds["lat"].values
+        lon = ds["lon"].values
+        lon_order = np.arange(W)
+        if lon_180:
+            lon = ((lon + 180.0) % 360.0) - 180.0
+            lon_order = np.argsort(lon, kind="stable")
+            lon = lon[lon_order]
+
+        # memory: ~3x the block read (data, sort copy in np.quantile, output)
+        per_year = (M if by_esm else E * M) * H * W * da.dtype.itemsize
+        yc = max(1, int(mem_gb * 1e9 // (3 * per_year)))
+
+        nc = netCDF4.Dataset(out_nc, "w", format="NETCDF4")
+        try:
+            lead = ()
+            if by_esm:
+                nc.createDimension("esm", E)
+                v = nc.createVariable("esm", str, ("esm",))
+                for i, e in enumerate(esms):
+                    v[i] = e
+                lead = ("esm",)
+            nc.createDimension("quantile", len(quantiles))
+            nc.createDimension("year", Y)
+            nc.createDimension("lat", H)
+            nc.createDimension("lon", W)
+            nc.createVariable("quantile", "f8", ("quantile",))[:] = quantiles
+            nc.createVariable("year", "i8", ("year",))[:] = years
+            nc.createVariable("lat", "f8", ("lat",))[:] = lat
+            nc.createVariable("lon", "f8", ("lon",))[:] = lon
+            v = nc.createVariable("fair_scenario", str, ())
+            v[0] = str(scenario)
+            if not by_esm:
+                v_nesm = nc.createVariable("n_esm", "i4", ("year",))
+                v_nesm.long_name = "number of ESMs pooled"
+
+            nc_dtype = np.dtype(dtype)
+            fill = nc_dtype.type(np.nan)
+            kw = dict(zlib=zlib, complevel=1 if zlib else None, fill_value=fill)
+            q_dims = lead + ("quantile", "year", "lat", "lon")
+            m_dims = lead + ("year", "lat", "lon")
+            vq = nc.createVariable(var, nc_dtype, q_dims,
+                                   chunksizes=(1,) * (len(q_dims) - 3) + (1, H, W), **kw)
+            vm = nc.createVariable(f"{var}_mean", nc_dtype, m_dims,
+                                   chunksizes=(1,) * (len(m_dims) - 3) + (1, H, W), **kw)
+            vattrs = {k: a for k, a in da.attrs.items() if k != "_FillValue"}
+            if var == "pr":
+                vattrs["note"] = ("statistics of the log ratio: quantiles map to quantiles "
+                                  "of the ratio via exp(); mean = log of the geometric-mean "
+                                  "ratio")
+            for v, what in ((vq, "quantiles"), (vm, "mean")):
+                v.setncatts(vattrs)
+                v.statistic = f"{what} over realisations" + ("" if by_esm else
+                                                              " of all ESMs pooled")
+                v.coordinates = "fair_scenario"
+
+            g = {k: a for k, a in ds.attrs.items() if k != "source_files"}
+            g.update(attrs or {})
+            g.update(scenario=str(scenario), source_file=os.path.abspath(in_nc),
+                     esms=", ".join(esms))
+            nc.setncatts({k: (json.dumps(a) if isinstance(a, (dict, list)) else a)
+                          for k, a in g.items()})
+
+            def stats(x):            # x [N, H, W] -> mean [H, W], quantiles [Q, H, W]
+                x = x[..., lon_order]
+                return (x.mean(axis=0, dtype=np.float64),
+                        np.quantile(x, quantiles, axis=0))
+
+            partial = []
+            for y0 in range(0, Y, yc):
+                y1 = min(Y, y0 + yc)
+                if by_esm:
+                    for e in range(E):
+                        x = da.isel(esm=e, year=slice(y0, y1)).values     # [M, y, H, W]
+                        for k in range(y1 - y0):
+                            if np.isnan(x[:, k]).all():
+                                continue                                  # ESM ends early
+                            vm[e, y0 + k], vq[e, :, y0 + k] = stats(x[:, k])
+                else:
+                    x = da.isel(year=slice(y0, y1)).values                # [E, M, y, H, W]
+                    for k in range(y1 - y0):
+                        ok = [e for e in range(E) if not np.isnan(x[e, :, k]).all()]
+                        v_nesm[y0 + k] = len(ok)
+                        if not ok:
+                            continue
+                        if len(ok) < E:
+                            partial.append(int(years[y0 + k]))
+                        vm[y0 + k], vq[:, y0 + k] = stats(x[ok, :, k].reshape(-1, H, W))
+                print(f"  {var}: years {years[y0]}-{years[y1 - 1]} done", flush=True)
+            if partial:
+                print(f"[warn] {var}: not all ESMs pooled in {len(partial)} years "
+                      f"({min(partial)}-{max(partial)}), see n_esm", flush=True)
+        finally:
+            nc.close()
+    print(f"Saved -> {out_nc}", flush=True)
+    return out_nc
+
+
+def gridcell_quantiles_by_esm(tas_nc, pr_nc, out_dir, scenario, model_name="SCALES-MESH",
+                              aggregation="gridcell", quantity="quantiles-by-ESM",
+                              quantiles=STAT_QUANTILES, mem_gb=4.0, dtype=np.float64,
+                              lon_180=True, zlib=False, attrs=None):
+    """
+    Per-ESM statistics over realisations of the `concat_esm_annual_files` outputs.
+
+    For every ESM, year and grid cell: the quantiles in `quantiles` (default 1,
+    2.5, 5, 10, 17, 33, 50, 67, 83, 90, 95, 97.5, 99 %) and the mean over the
+    realisations. Layout as the reference files, with a leading esm dim:
+        tas       (esm, quantile, year, lat, lon)
+        tas_mean  (esm, year, lat, lon)
+        fair_scenario  scalar coord
+    Files: {out_dir}/{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc
+    Years an ESM does not cover stay NaN.
+    dtype    output dtype (float64 as the reference files).
+    lon_180  write lon as -180..180, ascending (as the reference files).
+    mem_gb   rough memory budget, sets how many years are read at once.
+    Returns (out_tas_nc, out_pr_nc).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    return tuple(
+        _gridcell_stats(in_nc, var, os.path.join(
+            out_dir, f"{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc"),
+            scenario, quantiles, True, mem_gb, dtype, lon_180, zlib, attrs)
+        for var, in_nc in (("tas", tas_nc), ("pr", pr_nc)))
+
+
+def gridcell_quantiles_across_esm(tas_nc, pr_nc, out_dir, scenario, model_name="SCALES-MESH",
+                                  aggregation="gridcell", quantity="quantiles-across-ESM",
+                                  quantiles=STAT_QUANTILES, mem_gb=4.0, dtype=np.float64,
+                                  lon_180=True, zlib=False, attrs=None):
+    """
+    As `gridcell_quantiles_by_esm`, but over all realisations of all ESMs pooled
+    (same number of realisations per ESM, so each ESM has equal weight):
+        tas       (quantile, year, lat, lon)
+        tas_mean  (year, lat, lon)
+        n_esm     (year)  number of ESMs pooled
+    In years where some ESMs have no data only the ESMs with data are pooled
+    (n_esm < number of ESMs); years with none are NaN.
+    Returns (out_tas_nc, out_pr_nc).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    return tuple(
+        _gridcell_stats(in_nc, var, os.path.join(
+            out_dir, f"{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc"),
+            scenario, quantiles, False, mem_gb, dtype, lon_180, zlib, attrs)
+        for var, in_nc in (("tas", tas_nc), ("pr", pr_nc)))

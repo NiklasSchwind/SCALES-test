@@ -164,3 +164,164 @@ class FastMIPPhase3:
             "time": year + (month - 0.5) / months_per_year,  # mid-month decimal year
         })
         return gsat, times, list(g["ensemble_member"])
+
+    # ------------------------------------------------------------------ plots
+    @staticmethod
+    def plot_scenario_region(
+        data: dict,
+        scenario: str,
+        region: int | str,
+        start_year: int,
+        region_names: list[str] | None = None,
+        show_monthly: bool = True,
+        show_spread: bool = True,
+        axes=None,
+    ):
+        """Plot one scenario for all ESMs in one region: member mean (monthly, faint)
+        and annual mean of the member mean (bold), for tas and pr.
+
+        data:         {esm: {scenario: array [members, time, channel, region]}};
+                      channel 0 = tas, 1 = pr; monthly, starting in January of start_year
+        region:       region index, or a name looked up in region_names
+        show_spread:  shade +-1 std across members of the annual means
+        Returns (fig, axes). ESMs without this scenario are skipped.
+        """
+        import matplotlib.pyplot as plt
+
+        if isinstance(region, str):
+            if region_names is None:
+                raise ValueError("region given by name: pass region_names")
+            r = list(region_names).index(region)
+            rlabel = region
+        else:
+            r = int(region)
+            rlabel = region_names[r] if region_names is not None else f"region {r}"
+
+        if axes is None:
+            fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+        else:
+            fig = axes[0].figure
+
+        esms = [e for e in data if scenario in data[e]]
+        if not esms:
+            raise KeyError(f"No ESM has scenario {scenario!r}")
+        colors = plt.cm.tab10(np.linspace(0, 1, 10))
+
+        for i, esm in enumerate(esms):
+            x = np.asarray(data[esm][scenario])[..., r]       # [M, T, C]
+            M, T, C = x.shape
+            n_years = T // 12
+            if T % 12:
+                warnings.warn(f"{esm}: {T % 12} trailing months of an incomplete year "
+                              "left out of the annual means")
+            t_month = start_year + (np.arange(T) + 0.5) / 12
+            years = start_year + np.arange(n_years)
+            annual = x[:, :n_years * 12].reshape(M, n_years, 12, C).mean(axis=2)  # [M, Y, C]
+            col = colors[i % 10]
+
+            for c, ax in enumerate(axes[:2]):
+                if show_monthly:
+                    ax.plot(t_month, x[:, :, c].mean(axis=0), color=col, lw=0.5, alpha=0.3)
+                am = annual[:, :, c].mean(axis=0)
+                ax.plot(years + 0.5, am, color=col, lw=2, label=f"{esm} (n={M})")
+                if show_spread and M > 1:
+                    sd = annual[:, :, c].std(axis=0)
+                    ax.fill_between(years + 0.5, am - sd, am + sd, color=col, alpha=0.15, lw=0)
+
+        axes[0].set_ylabel("tas")
+        axes[1].set_ylabel("pr")
+        axes[1].set_xlabel("year")
+        axes[0].set_title(f"{scenario} — {rlabel}: member mean (annual bold, monthly faint)")
+        axes[0].legend(fontsize=8, ncol=2)
+        for ax in axes[:2]:
+            ax.grid(alpha=0.3)
+        fig.tight_layout()
+        return fig, axes
+
+    # ------------------------------------------------------------------ save
+    @staticmethod
+    def save_esm_scenario_netcdf(
+        data: dict,
+        region_names: list[str],
+        min_year: int,
+        max_year: int,
+        out_dir: str | Path,
+        realisation_names: dict | None = None,
+        pad_with_nan: bool = False,
+        suffix: str = "tas_pr_monthly",
+    ) -> list[Path]:
+        """Save {esm: {scenario: array [members, time, channel, region]}} as one
+        NetCDF per (esm, scenario), in the format of run_projections_and_save:
+        variables tas/pr with dims (esm, realisation, time, region), cftime time axis.
+
+        Data is monthly and starts in January of min_year; channel 0 = tas, 1 = pr.
+        Months after December of max_year are dropped. ESMs that end before max_year
+        are written up to their last month, or NaN-padded to max_year if pad_with_nan.
+        realisation_names: optional {esm: {scenario: names}}; default "0", "1", ...
+        Files: out_dir/{esm}_{scenario}_{suffix}.nc. Returns the written paths.
+        """
+        import cftime
+        import xarray as xr
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        n_months_max = (max_year - min_year + 1) * 12
+        written = []
+
+        for esm, scen_dict in data.items():
+            for scenario, arr in scen_dict.items():
+                x = np.asarray(arr, dtype=float)              # [M, T, C, R]
+                if x.ndim != 4 or x.shape[2] < 2:
+                    raise ValueError(f"{esm}/{scenario}: expected [members, time, channel>=2, "
+                                     f"region], got {x.shape}")
+                M, T, _, R = x.shape
+                if R != len(region_names):
+                    raise ValueError(f"{esm}/{scenario}: {R} regions but "
+                                     f"{len(region_names)} region names")
+
+                x = x[:, :n_months_max]
+                n_valid = x.shape[1]
+                if n_valid < n_months_max:
+                    last = min_year + (n_valid - 1) // 12
+                    warnings.warn(f"{esm}/{scenario}: data ends {last}-"
+                                  f"{(n_valid - 1) % 12 + 1:02d}, before {max_year}-12"
+                                  + (" (NaN-padded)" if pad_with_nan else ""))
+                    if pad_with_nan:
+                        pad = np.full((M, n_months_max - n_valid) + x.shape[2:], np.nan)
+                        x = np.concatenate([x, pad], axis=1)
+                T = x.shape[1]
+
+                time_index = [cftime.DatetimeGregorian(min_year + k // 12, k % 12 + 1, 1)
+                              for k in range(T)]
+                names = None
+                if realisation_names is not None:
+                    names = realisation_names.get(esm, {}).get(scenario)
+                names = np.array([str(i) for i in range(M)] if names is None else list(names))
+                if len(names) != M:
+                    raise ValueError(f"{esm}/{scenario}: {M} members but "
+                                     f"{len(names)} realisation names")
+
+                ds = xr.Dataset(
+                    data_vars={
+                        "tas": (["realisation", "time", "region"], x[:, :, 0, :],
+                                {"long_name": "Near-surface air temperature anomaly",
+                                 "units": "K"}),
+                        "pr":  (["realisation", "time", "region"], x[:, :, 1, :],
+                                {"long_name": "Precipitation flux", "units": "kg m-2 s-1"}),
+                    },
+                    coords={
+                        "realisation": ("realisation", names),
+                        "time":        ("time",        time_index),
+                        "region":      ("region",      list(region_names)),
+                        "esm":         esm,
+                    },
+                    attrs={"scenario": scenario,
+                           "description": "SCALES monthly emulator output — FastMIP GMT projections",
+                           "last_valid_month": str(time_index[min(n_valid, T) - 1])[:7]},
+                ).expand_dims("esm")
+
+                out_nc = out_dir / f"{esm}_{scenario}_{suffix}.nc"
+                ds.to_netcdf(out_nc)
+                written.append(out_nc)
+                print(f"Saved {esm}/{scenario} {tuple(ds.tas.shape)} -> {out_nc}", flush=True)
+        return written
