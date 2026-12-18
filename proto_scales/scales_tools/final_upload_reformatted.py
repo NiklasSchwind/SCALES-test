@@ -19,8 +19,22 @@ def ensure_remote_path(ftp, remote_path):
         ftp.cwd(part)
 
 
-def upload_directory(ftp, local_dir, remote_dir):
-    """Upload all files in local_dir into remote_dir on the FTP server."""
+def list_remote_files(ftp):
+    """Names in the current remote directory (an empty directory may raise 550)."""
+    try:
+        return {os.path.basename(n.rstrip("/")) for n in ftp.nlst()}
+    except error_perm as e:
+        if str(e).startswith("550"):
+            return set()
+        raise
+
+
+def upload_directory(ftp, local_dir, remote_dir, delete_existing=True):
+    """Upload all files in local_dir into remote_dir on the FTP server.
+
+    With delete_existing, a remote file with the same name is deleted first,
+    so the upload replaces it instead of relying on STOR to overwrite.
+    """
     files = [f for f in os.listdir(local_dir) if os.path.isfile(os.path.join(local_dir, f))]
     if not files:
         print(f"No files found in {local_dir}")
@@ -28,15 +42,25 @@ def upload_directory(ftp, local_dir, remote_dir):
 
     ftp.cwd(remote_dir)
     print(f"Current remote directory {ftp.pwd()}")
+    existing = list_remote_files(ftp) if delete_existing else set()
+    n_uploaded = 0
     for filename in files:
+        if filename in existing:
+            try:
+                ftp.delete(filename)
+                print(f"Deleted remote: {filename}")
+            except error_perm as e:
+                print(f"Skipped {filename}: could not delete remote file ({e})")
+                continue
         local_path = os.path.join(local_dir, filename)
         with open(local_path, "rb") as f:
             try:
                 ftp.storbinary(f"STOR {filename}", f)
                 print(f"Uploaded: {filename}")
+                n_uploaded += 1
             except error_perm as e:
                 print(f"Skipped {filename}: {e}")
-    print(f"\nUploaded {len(files)} file(s) to {remote_dir}/")
+    print(f"\nUploaded {n_uploaded}/{len(files)} file(s) to {remote_dir}/")
 
 
 def download_file(ftp, remote_dir, filename, local_dir):
