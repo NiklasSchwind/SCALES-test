@@ -32,6 +32,70 @@ ID_COLS = [
 KEY_COLS = ["scenario", "climate_model", "calibration"]
 
 
+METADATA_KEYS = ("author", "training_declaration", "ESM_input_version", "emulator_version")
+DEFAULT_EMULATOR_VERSION = "SCALES v2"
+
+# Training data of the SCALES v2 (scales_dit) model used for the FastMIP runs:
+# the scales_dit scenario list (proto_scales/scales_dit/configs/multi_esm.yaml)
+# with ssp126 added and ssp245 removed. Every run is preceded by its baseline run
+# (historical for SSPs, piControl otherwise; prepare_data.process_scenarios).
+SCALES_TRAINING_ESMS = ("ACCESS-ESM1-5", "CanESM5", "IPSL-CM6A-LR", "MIROC6", "MPI-ESM1-2-LR")
+SCALES_TRAINING_SCENARIOS = (
+    "ssp126", "ssp370", "ssp460", "ssp585", "ssp534-over", "abrupt-4xco2",
+    "esm-1pct-brch-750pgc-from-025", "esm-1pct-brch-1000pgc-from-025",
+    "esm-1pct-brch-2000pgc-from-025",
+    "flat10-from-025", "flat10-zec-from-025", "flat10-cdr-from-025",
+)
+SCALES_HELD_OUT_SCENARIOS = ("ssp245", "ssp119")
+DEFAULT_TRAINING_DECLARATION = (
+    f"{DEFAULT_EMULATOR_VERSION} (scales_dit) trained on monthly regional (IPCC AR6) "
+    f"tas and pr anomalies of the CMIP6 ESMs {', '.join(SCALES_TRAINING_ESMS)}, "
+    f"all available members of the experiments {', '.join(SCALES_TRAINING_SCENARIOS)} "
+    "(where an ESM provides them), each preceded by its baseline run (historical for "
+    "SSPs, piControl otherwise). Not in the training data: "
+    f"{', '.join(SCALES_HELD_OUT_SCENARIOS)}. "
+    "Overshoot, flat10, ZECMIP or CDR runs seen in training: YES - overshoot "
+    "(ssp534-over, flat10-cdr-from-025), flat10 (flat10-from-025, flat10-zec-from-025, "
+    "flat10-cdr-from-025), ZECMIP (esm-1pct-brch-750/1000/2000pgc-from-025) and CDR / "
+    "net-negative emissions (flat10-cdr-from-025, ssp534-over)."
+)
+
+
+def _file_metadata(n_realisations: int, inherited: dict | None = None,
+                   defaults: dict | None = None, **given) -> dict:
+    """Global attributes author, date, n_realisations, emulator_version,
+    training_declaration, ESM_input_version.
+
+    given:      values passed by the caller (None = not given).
+    inherited:  attributes of the input file; used where a value is not given.
+    defaults:   used where a value is neither given nor inherited
+                (emulator_version and training_declaration default to SCALES v2).
+    Values found nowhere are written as "not specified", with a warning.
+    date is today's date (ISO), the creation date of the file.
+    """
+    import datetime
+
+    inherited = inherited or {}
+    defaults = {"emulator_version": DEFAULT_EMULATOR_VERSION,
+                "training_declaration": DEFAULT_TRAINING_DECLARATION, **(defaults or {})}
+    meta, missing = {}, []
+    for key in METADATA_KEYS:
+        val = given.get(key)
+        if val is None:
+            val = inherited.get(key)
+        if val is None:
+            val = defaults.get(key)
+        if val is None or val == "not specified":
+            missing.append(key)
+            val = "not specified"
+        meta[key] = str(val)
+    if missing:
+        warnings.warn(f"metadata not given, written as 'not specified': {missing}")
+    meta["date"] = datetime.date.today().isoformat()
+    meta["n_realisations"] = np.int32(n_realisations)
+    return meta
+
+
 class FastMIPPhase3:
     def __init__(self, csv_files: str | Path | Iterable[str | Path], variable: str = "GSAT"):
         if isinstance(csv_files, (str, Path)):
@@ -333,8 +397,20 @@ class FastMIPPhase3:
         out_dir: str | Path,
         variables: Iterable[str] = ("tas", "pr"),
         annual: bool = True,
+        author: str | None = None,
+        training_declaration: str = DEFAULT_TRAINING_DECLARATION,
+        esm_input_version: str | None = None,
+        emulator_version: str = DEFAULT_EMULATOR_VERSION,
     ) -> dict:
         """Stack the per-ESM files of save_esm_scenario_netcdf for one scenario along esm.
+
+        Data are written as float32. Global attributes author, date (today),
+        n_realisations (realisations per ESM), emulator_version (default
+        "SCALES v2"), training_declaration (default DEFAULT_TRAINING_DECLARATION:
+        the SCALES v2 training data, incl. whether overshoot/flat10/ZECMIP/CDR
+        runs were seen) and ESM_input_version (default: the ESMs of this
+        scenario, from `files`); author not given is written as "not specified"
+        with a warning.
 
         annual=True (default): annual means of the monthly data (12 months, equal
         weights, as the gridcell files), dims (esm, realisation, year, region) with
@@ -418,16 +494,23 @@ class FastMIPPhase3:
                 da = da.transpose("esm", "realisation", "year", "region")
                 da.attrs = {**attrs, "cell_methods": "time: mean (annual, 12 months)"}
 
+            da = da.astype(np.float32)                            # keeps attrs
             ds_out = da.to_dataset(name=var)
             ds_out = ds_out.assign_coords(last_valid_month=("esm", last_valid))
             ds_out.attrs = {
+                **_file_metadata(da.sizes["realisation"],
+                                 defaults={"ESM_input_version": ", ".join(map(str, esms))},
+                                 author=author,
+                                 training_declaration=training_declaration,
+                                 ESM_input_version=esm_input_version,
+                                 emulator_version=emulator_version),
                 "scenario": scenario_name,
                 "description": (f"SCALES {'annual' if annual else 'monthly'} emulator "
                                 "output — FastMIP GMT projections"),
                 "esms": ", ".join(map(str, esms)),
                 "source_files": "; ".join(str(Path(files[e]).resolve()) for e in esms),
             }
-            out_nc = out_dir / f"{var}_{scenario_name}_SCALES_region_selected-realisations.nc"
+            out_nc = out_dir / f"{var}_{scenario_name}_SCALES_regional_selected-realisations.nc"
             ds_out.to_netcdf(out_nc)
             out[var] = out_nc
             print(f"Saved {var} {tuple(da.shape)} -> {out_nc}", flush=True)
@@ -524,8 +607,19 @@ class FastMIPPhase3:
         out_dir: str | Path,
         by_esm: bool = True,
         quantiles: Iterable[float] = STAT_QUANTILES,
+        author: str | None = None,
+        training_declaration: str | None = None,
+        esm_input_version: str | None = None,
+        emulator_version: str | None = None,
     ) -> dict:
-        """Mean and quantiles over realisations of the concat_esm_region_files outputs.
+        """Mean, standard deviation and quantiles over realisations of the
+        concat_esm_region_files outputs (computed in float64, written as float32).
+
+        Metadata (author, training_declaration, esm_input_version,
+        emulator_version): None = taken from the input file's attributes, else
+        the SCALES defaults (ESM_input_version: the file's esm coord). date
+        is today's date; n_realisations is the number of realisations per ESM
+        (across ESMs, see n_esm for how many ESMs are pooled in each year).
 
         files:      {var: path}, e.g. the return value of concat_esm_region_files.
         by_esm:     True: statistics per ESM; False: over all realisations of all
@@ -538,6 +632,7 @@ class FastMIPPhase3:
         (or ...-across-ESM.nc) with
             {var}       ([esm,] quantile, year|time, region)
             {var}_mean  ([esm,] year|time, region)
+            {var}_std   ([esm,] year|time, region)  sample std (ddof=1)
         and, across ESMs, n_esm (year|time): the number of ESMs pooled. Where an
         ESM has no data (it ended early) it is left out of the pool; periods
         with no data at all are NaN. Returns {var: path}.
@@ -571,11 +666,13 @@ class FastMIPPhase3:
                     q_val = np.nanquantile(x, quantiles, axis=1)    # [Q, E, T, R]
                     q_val = np.moveaxis(q_val, 0, 1)                # [E, Q, T, R]
                     m_val = np.nanmean(x, axis=1)                   # [E, T, R]
+                    s_val = np.nanstd(x, axis=1, ddof=1)            # [E, T, R]
                     lead = {"esm": da["esm"].values}
                 else:
                     pooled = x.reshape(E * M, T, R)
                     q_val = np.nanquantile(pooled, quantiles, axis=0)  # [Q, T, R]
                     m_val = np.nanmean(pooled, axis=0)                 # [T, R]
+                    s_val = np.nanstd(pooled, axis=0, ddof=1)          # [T, R]
                     lead = {}
                     n_esm = (~np.isnan(x).all(axis=(1, 3))).sum(axis=0)   # [T]
 
@@ -585,8 +682,13 @@ class FastMIPPhase3:
             m_dims = list(lead) + [tdim, "region"]
             how = "over realisations" + ("" if by_esm else " of all ESMs pooled")
             ds_out = xr.Dataset(
-                {var: (q_dims, q_val, {**v_attrs, "statistic": f"quantiles {how}"}),
-                 f"{var}_mean": (m_dims, m_val, {**v_attrs, "statistic": f"mean {how}"})},
+                {var: (q_dims, q_val.astype(np.float32),
+                       {**v_attrs, "statistic": f"quantiles {how}"}),
+                 f"{var}_mean": (m_dims, m_val.astype(np.float32),
+                                 {**v_attrs, "statistic": f"mean {how}"}),
+                 f"{var}_std": (m_dims, s_val.astype(np.float32),
+                                {**v_attrs, "statistic": f"standard deviation {how} "
+                                                         "(sample, ddof=1)"})},
                 coords=coords,
             )
             if by_esm and last_valid is not None:
@@ -601,11 +703,19 @@ class FastMIPPhase3:
                           f"({t[partial[0]]} - {t[partial[-1]]}), see n_esm", flush=True)
             if var == "pr" and "log" in str(v_attrs.get("long_name", "")).lower():
                 ds_out[f"{var}_mean"].attrs["note"] = "mean of the log ratio (geometric mean)"
+            meta = _file_metadata(M, inherited=g_attrs,
+                                  defaults={"ESM_input_version":
+                                            ", ".join(map(str, da["esm"].values))},
+                                  author=author,
+                                  training_declaration=training_declaration,
+                                  ESM_input_version=esm_input_version,
+                                  emulator_version=emulator_version)
             ds_out.attrs = {**{k: a for k, a in g_attrs.items() if k != "source_files"},
+                            **meta,
                             "scenario": str(scenario_name), "quantity": quantity,
                             "source_file": str(Path(path).resolve())}
 
-            out_nc = out_dir / f"{var}_{scenario_name}_SCALES_region_{quantity}.nc"
+            out_nc = out_dir / f"{var}_{scenario_name}_SCALES_regional_{quantity}.nc"
             ds_out.to_netcdf(out_nc)
             out[var] = out_nc
             print(f"Saved {var} {dict(ds_out[var].sizes)} -> {out_nc}", flush=True)
