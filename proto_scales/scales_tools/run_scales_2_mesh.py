@@ -524,8 +524,8 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
                  per grid cell, in K.
     pr           (realisation, year, lat, lon)  annual mean pr (absolute), in
                  mm/day (mesh pr in kg m-2 s-1 x 86400).
-    pr_baseline  (lat, lon)  `pr_baseline_nc` in mm/day (units read from the
-                 file, kg m-2 s-1 if missing), so pr - pr_baseline is the
+    pr_clim      (lat, lon)  `pr_baseline_nc` in mm/day (units read from the
+                 file, kg m-2 s-1 if missing), so pr - pr_clim is the
                  anomaly.
 
     plus a JSON file of the file metadata.
@@ -619,15 +619,15 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
             "units": "mm/day",
             "method": ("annual mean of monthly pr, kg m-2 s-1 x 86400; "
                        "complete years only")}),
-         "pr_baseline": (("lat", "lon"), base_pr_mm, {
-            "long_name": "Precipitation baseline",
+         "pr_clim": (("lat", "lon"), base_pr_mm, {
+            "long_name": "Precipitation climatology (baseline)",
             "units": "mm/day",
             "method": f"pr of pr_baseline_file x {factor:g}",
             **{k: v for k, v in pr_base_attrs.items()
                if k not in ("units", "long_name", "_FillValue")}})},
         coords=coords, attrs=g)
     os.makedirs(os.path.dirname(os.path.abspath(out_nc)), exist_ok=True)
-    enc = ({v: {"zlib": True, "complevel": 1} for v in ("tas", "pr", "pr_baseline")}
+    enc = ({v: {"zlib": True, "complevel": 1} for v in ("tas", "pr", "pr_clim")}
            if zlib else None)
     ds_out.to_netcdf(out_nc, encoding=enc)
     print(f"Saved -> {out_nc}", flush=True)
