@@ -511,6 +511,7 @@ def _pr_to_mm_day_factor(units):
 
 def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
                             calibration_names, out_tas_nc, out_pr_nc,
+                            esm=None, scenario=None,
                             pr_baseline_mm_nc=None, attrs_json=None,
                             esm_input_version=None, pr_mode="anomaly",
                             author=MESH_AUTHOR, emulator=MESH_EMULATOR,
@@ -530,20 +531,29 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     pr_baseline_mm_nc  `pr_baseline_nc` converted to mm/day (same grid, attrs;
                        units read from the file, kg m-2 s-1 if missing).
                        Default: next to out_pr_nc, <baseline stem>_mm-day.nc.
-    attrs_json         metadata JSON. Default: attrs.json next to out_tas_nc
-                       (pass a per-ESM path if several ESMs share a folder).
+    esm, scenario      ESM and scenario of this output: name the metadata file,
+                       are written as global attributes of the .nc files, and esm
+                       is the default ESM_input_version. Default attrs["esm"] /
+                       attrs["scenario"].
+    attrs_json         metadata JSON. Default: attrs_{esm}_{scenario}.json next
+                       to out_tas_nc (needs esm and scenario).
                        Keys: emulator, emulator_version, author, date (today),
                        n_realisations (= M), reference_period (first-last
                        complete year written), training_declaration,
                        ESM_input_version.
     esm_input_version  ESM(s) whose GSAT/patterns drive this output; default
-                       attrs["esm"] if given, else "not specified" (warning).
+                       esm, else "not specified" (warning).
 
     All other arguments as in `mesh_to_annual_anomaly_files`.
     Returns (out_tas_nc, out_pr_nc, pr_baseline_mm_nc, attrs_json).
     """
     import datetime
 
+    esm = esm if esm is not None else (attrs or {}).get("esm")
+    scenario = scenario if scenario is not None else (attrs or {}).get("scenario")
+    if attrs_json is None and (esm is None or scenario is None):
+        raise ValueError("pass esm and scenario (they name attrs_{esm}_{scenario}.json), "
+                         "or attrs_json=")
     if pr_mode not in ("anomaly", "absolute"):
         raise ValueError(f"pr_mode must be 'anomaly' or 'absolute', got {pr_mode!r}")
     mesh = np.asarray(mesh) if not hasattr(mesh, "shape") else mesh
@@ -602,6 +612,10 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
               "year": ("year", np.asarray(years, dtype=np.int64)),
               "lat": ("lat", lat_o), "lon": ("lon", lon_o)}
     common = dict(attrs or {})
+    if esm is not None:
+        common["esm"] = str(esm)
+    if scenario is not None:
+        common["scenario"] = str(scenario)
     common["description"] = (f"{emulator} gridded emulator output, annual "
                              + ("anomalies" if pr_mode == "anomaly"
                                 else "tas anomalies and absolute pr"))
@@ -636,7 +650,7 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
 
     # --- metadata
     if esm_input_version is None:
-        esm_input_version = (attrs or {}).get("esm")
+        esm_input_version = esm
     if esm_input_version is None:
         print("[warn] ESM_input_version not given: written as 'not specified'", flush=True)
         esm_input_version = "not specified"
@@ -649,7 +663,8 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
             "training_declaration": str(training_declaration),
             "ESM_input_version": str(esm_input_version)}
     if attrs_json is None:
-        attrs_json = os.path.join(os.path.dirname(os.path.abspath(out_tas_nc)), "attrs.json")
+        attrs_json = os.path.join(os.path.dirname(os.path.abspath(out_tas_nc)),
+                                  f"attrs_{esm}_{scenario}.json")
     os.makedirs(os.path.dirname(os.path.abspath(attrs_json)), exist_ok=True)
     with open(attrs_json, "w") as f:
         json.dump(meta, f, indent=2)
