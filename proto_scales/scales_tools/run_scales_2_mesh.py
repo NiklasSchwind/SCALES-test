@@ -510,33 +510,32 @@ def _pr_to_mm_day_factor(units):
 
 
 def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
-                            calibration_names, out_tas_nc, out_pr_nc,
-                            esm=None, scenario=None,
-                            pr_baseline_mm_nc=None, attrs_json=None,
-                            esm_input_version=None, pr_mode="anomaly",
+                            calibration_names, out_nc, esm=None, scenario=None,
+                            attrs_json=None, esm_input_version=None,
                             author=MESH_AUTHOR, emulator=MESH_EMULATOR,
                             emulator_version=MESH_EMULATOR_VERSION,
                             training_declaration=MESH_TRAINING_DECLARATION,
                             tas_channel=0, pr_channel=1, lat=None, lon=None,
                             member_chunk=16, dtype=np.float32, zlib=False, attrs=None):
     """
-    As `mesh_to_annual_anomaly_files`, but pr in mm/day instead of a log ratio,
-    plus the pr baseline in mm/day and a JSON file of the file metadata.
+    Monthly gridded output -> one annual netCDF file with
 
-    tas  annual mean of (tas - baseline) per grid cell, in K (as before).
-    pr   pr_mode "anomaly" (default): annual mean pr minus the baseline, mm/day;
-         pr_mode "absolute": annual mean pr, mm/day.
-         The mesh pr is in kg m-2 s-1 (x 86400 -> mm/day).
+    tas          (realisation, year, lat, lon)  annual mean of (tas - baseline)
+                 per grid cell, in K.
+    pr           (realisation, year, lat, lon)  annual mean pr (absolute), in
+                 mm/day (mesh pr in kg m-2 s-1 x 86400).
+    pr_baseline  (lat, lon)  `pr_baseline_nc` in mm/day (units read from the
+                 file, kg m-2 s-1 if missing), so pr - pr_baseline is the
+                 anomaly.
 
-    pr_baseline_mm_nc  `pr_baseline_nc` converted to mm/day (same grid, attrs;
-                       units read from the file, kg m-2 s-1 if missing).
-                       Default: next to out_pr_nc, <baseline stem>_mm-day.nc.
+    plus a JSON file of the file metadata.
+
+    out_nc             output path (folder is created).
     esm, scenario      ESM and scenario of this output: name the metadata file,
-                       are written as global attributes of the .nc files, and esm
-                       is the default ESM_input_version. Default attrs["esm"] /
-                       attrs["scenario"].
+                       are written as global attributes, and esm is the default
+                       ESM_input_version. Default attrs["esm"] / attrs["scenario"].
     attrs_json         metadata JSON. Default: attrs_{esm}_{scenario}.json next
-                       to out_tas_nc (needs esm and scenario).
+                       to out_nc (needs esm and scenario).
                        Keys: emulator, emulator_version, author, date (today),
                        n_realisations (= M), reference_period (first-last
                        complete year written), training_declaration,
@@ -544,8 +543,10 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     esm_input_version  ESM(s) whose GSAT/patterns drive this output; default
                        esm, else "not specified" (warning).
 
-    All other arguments as in `mesh_to_annual_anomaly_files`.
-    Returns (out_tas_nc, out_pr_nc, pr_baseline_mm_nc, attrs_json).
+    mesh, baselines, times, calibration_names, channels, lat/lon, member_chunk,
+    dtype, zlib, attrs as in `mesh_to_annual_anomaly_files` (complete years
+    only; the tas baseline is not written).
+    Returns (out_nc, attrs_json).
     """
     import datetime
 
@@ -554,8 +555,6 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     if attrs_json is None and (esm is None or scenario is None):
         raise ValueError("pass esm and scenario (they name attrs_{esm}_{scenario}.json), "
                          "or attrs_json=")
-    if pr_mode not in ("anomaly", "absolute"):
-        raise ValueError(f"pr_mode must be 'anomaly' or 'absolute', got {pr_mode!r}")
     mesh = np.asarray(mesh) if not hasattr(mesh, "shape") else mesh
     if mesh.ndim != 5:
         raise ValueError(f"mesh must be [T, M, C, H, W], got shape {mesh.shape}")
@@ -568,20 +567,10 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
 
     base_tas, lat_o, lon_o = _open_baseline(tas_baseline_nc, "tas", lat, lon, H, W)
     base_pr, _, _ = _open_baseline(pr_baseline_nc, "pr", lat, lon, H, W)
-
-    # --- pr baseline -> mm/day (whole file, own grid)
     with xr.open_dataset(pr_baseline_nc) as ds:
-        ds_base = ds.load()
-    factor = _pr_to_mm_day_factor(ds_base["pr"].attrs.get("units"))
-    base_pr_mm = base_pr * factor
-    ds_base["pr"] = ds_base["pr"] * factor
-    ds_base["pr"].attrs.update(units="mm/day")
-    ds_base.attrs["converted_from"] = os.path.abspath(pr_baseline_nc)
-    ds_base.attrs["conversion"] = f"x {factor:g} to mm/day"
-    if pr_baseline_mm_nc is None:
-        stem = os.path.splitext(os.path.basename(pr_baseline_nc))[0]
-        pr_baseline_mm_nc = os.path.join(os.path.dirname(os.path.abspath(out_pr_nc)),
-                                         f"{stem}_mm-day.nc")
+        pr_base_attrs = dict(ds["pr"].attrs)
+    factor = _pr_to_mm_day_factor(pr_base_attrs.get("units"))
+    base_pr_mm = (base_pr * factor).astype(dtype)
 
     # --- complete years, in order of first appearance
     yr = np.array([t.year for t in time_index])
@@ -599,54 +588,49 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
 
     tas_out = np.empty((M, Y, H, W), dtype=dtype)
     pr_out = np.empty((M, Y, H, W), dtype=dtype)
-    pr_ref = base_pr_mm if pr_mode == "anomaly" else 0.0
     for m0 in range(0, M, member_chunk):
         m1 = min(M, m0 + member_chunk)
         for j, idx in enumerate(groups):
             t_ann = mesh[idx, m0:m1, tas_channel].astype(np.float64).mean(axis=0)  # [m, H, W]
             p_ann = mesh[idx, m0:m1, pr_channel].astype(np.float64).mean(axis=0)
             tas_out[m0:m1, j] = t_ann - base_tas
-            pr_out[m0:m1, j] = p_ann * SECONDS_PER_DAY - pr_ref
+            pr_out[m0:m1, j] = p_ann * SECONDS_PER_DAY
 
     coords = {"realisation": ("realisation", np.asarray(calibration_names)),
               "year": ("year", np.asarray(years, dtype=np.int64)),
               "lat": ("lat", lat_o), "lon": ("lon", lon_o)}
-    common = dict(attrs or {})
+    g = dict(attrs or {})
     if esm is not None:
-        common["esm"] = str(esm)
+        g["esm"] = str(esm)
     if scenario is not None:
-        common["scenario"] = str(scenario)
-    common["description"] = (f"{emulator} gridded emulator output, annual "
-                             + ("anomalies" if pr_mode == "anomaly"
-                                else "tas anomalies and absolute pr"))
+        g["scenario"] = str(scenario)
+    g.update(description=(f"{emulator} gridded emulator output, annual means: tas anomaly, "
+                          "absolute pr and the pr baseline"),
+             tas_baseline_file=os.path.abspath(tas_baseline_nc),
+             pr_baseline_file=os.path.abspath(pr_baseline_nc))
     dims = ("realisation", "year", "lat", "lon")
-    ds_tas = xr.Dataset(
+    ds_out = xr.Dataset(
         {"tas": (dims, tas_out, {
             "long_name": "Near-surface air temperature anomaly (annual mean)",
-            "units": "K"})},
-        coords=coords,
-        attrs={**common, "baseline_file": os.path.abspath(tas_baseline_nc),
-               "method": "annual mean of (tas - per-cell baseline); complete years only"})
-    if pr_mode == "anomaly":
-        pr_long = "Precipitation anomaly (annual mean)"
-        pr_method = ("annual mean of monthly pr minus the per-cell baseline, in mm/day "
-                     "(kg m-2 s-1 x 86400); complete years only")
-    else:
-        pr_long = "Precipitation (annual mean)"
-        pr_method = ("annual mean of monthly pr, in mm/day (kg m-2 s-1 x 86400); "
-                     "complete years only")
-    ds_pr = xr.Dataset(
-        {"pr": (dims, pr_out, {"long_name": pr_long, "units": "mm/day"})},
-        coords=coords,
-        attrs={**common, "baseline_file": os.path.abspath(pr_baseline_mm_nc),
-               "method": pr_method})
-
-    for ds, path, var in ((ds_tas, out_tas_nc, "tas"), (ds_pr, out_pr_nc, "pr"),
-                          (ds_base, pr_baseline_mm_nc, "pr")):
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        enc = {var: {"zlib": True, "complevel": 1}} if zlib else None
-        ds.to_netcdf(path, encoding=enc)
-        print(f"Saved -> {path}", flush=True)
+            "units": "K",
+            "method": "annual mean of (tas - per-cell baseline); complete years only"}),
+         "pr": (dims, pr_out, {
+            "long_name": "Precipitation (annual mean)",
+            "units": "mm/day",
+            "method": ("annual mean of monthly pr, kg m-2 s-1 x 86400; "
+                       "complete years only")}),
+         "pr_baseline": (("lat", "lon"), base_pr_mm, {
+            "long_name": "Precipitation baseline",
+            "units": "mm/day",
+            "method": f"pr of pr_baseline_file x {factor:g}",
+            **{k: v for k, v in pr_base_attrs.items()
+               if k not in ("units", "long_name", "_FillValue")}})},
+        coords=coords, attrs=g)
+    os.makedirs(os.path.dirname(os.path.abspath(out_nc)), exist_ok=True)
+    enc = ({v: {"zlib": True, "complevel": 1} for v in ("tas", "pr", "pr_baseline")}
+           if zlib else None)
+    ds_out.to_netcdf(out_nc, encoding=enc)
+    print(f"Saved -> {out_nc}", flush=True)
 
     # --- metadata
     if esm_input_version is None:
@@ -663,13 +647,13 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
             "training_declaration": str(training_declaration),
             "ESM_input_version": str(esm_input_version)}
     if attrs_json is None:
-        attrs_json = os.path.join(os.path.dirname(os.path.abspath(out_tas_nc)),
+        attrs_json = os.path.join(os.path.dirname(os.path.abspath(out_nc)),
                                   f"attrs_{esm}_{scenario}.json")
     os.makedirs(os.path.dirname(os.path.abspath(attrs_json)), exist_ok=True)
     with open(attrs_json, "w") as f:
         json.dump(meta, f, indent=2)
     print(f"Saved -> {attrs_json}", flush=True)
-    return out_tas_nc, out_pr_nc, pr_baseline_mm_nc, attrs_json
+    return out_nc, attrs_json
 
 
 def concat_esm_annual_files(tas_files, pr_files, out_dir, scenario,
