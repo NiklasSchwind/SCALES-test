@@ -32,8 +32,10 @@ ID_COLS = [
 KEY_COLS = ["scenario", "climate_model", "calibration"]
 
 
-METADATA_KEYS = ("author", "training_declaration", "ESM_input_version", "emulator_version")
-DEFAULT_EMULATOR_VERSION = "SCALES v2"
+METADATA_KEYS = ("author", "emulator", "emulator_version", "training_declaration",
+                 "ESM_input_version")
+DEFAULT_EMULATOR = "SCALES"
+DEFAULT_EMULATOR_VERSION = "v2"
 
 # Training data of the SCALES v2 (scales_dit) model used for the FastMIP runs:
 # the scales_dit scenario list (proto_scales/scales_dit/configs/multi_esm.yaml)
@@ -48,7 +50,7 @@ SCALES_TRAINING_SCENARIOS = (
 )
 SCALES_HELD_OUT_SCENARIOS = ("ssp245", "ssp119")
 DEFAULT_TRAINING_DECLARATION = (
-    f"{DEFAULT_EMULATOR_VERSION} (scales_dit) trained on monthly regional (IPCC AR6) "
+    f"{DEFAULT_EMULATOR} {DEFAULT_EMULATOR_VERSION} (scales_dit) trained on monthly regional (IPCC AR6) "
     f"tas and pr anomalies of the CMIP6 ESMs {', '.join(SCALES_TRAINING_ESMS)}, "
     f"all available members of the experiments {', '.join(SCALES_TRAINING_SCENARIOS)} "
     "(where an ESM provides them), each preceded by its baseline run (historical for "
@@ -61,22 +63,37 @@ DEFAULT_TRAINING_DECLARATION = (
 )
 
 
-def _file_metadata(n_realisations: int, inherited: dict | None = None,
+def reference_period(coord) -> str:
+    """First to last time step of a year (int) or cftime/datetime time coordinate:
+    "2015-2100" for years, "2015-01 to 2100-12" for monthly times."""
+    v = np.asarray(coord.values if hasattr(coord, "values") else coord)
+    if v.size == 0:
+        return "not specified"
+    if np.issubdtype(v.dtype, np.integer):
+        return f"{int(v.min())}-{int(v.max())}"
+    first, last = min(v), max(v)
+    return f"{first.year:04d}-{first.month:02d} to {last.year:04d}-{last.month:02d}"
+
+
+def _file_metadata(n_realisations: int, period: str, inherited: dict | None = None,
                    defaults: dict | None = None, **given) -> dict:
-    """Global attributes author, date, n_realisations, emulator_version,
-    training_declaration, ESM_input_version.
+    """Global attributes author, date, emulator, emulator_version,
+    reference_period, n_realisations, training_declaration, ESM_input_version.
+
+    period:     reference_period, from the time axis of the data written.
 
     given:      values passed by the caller (None = not given).
     inherited:  attributes of the input file; used where a value is not given.
     defaults:   used where a value is neither given nor inherited
-                (emulator_version and training_declaration default to SCALES v2).
+                (emulator "SCALES", emulator_version "v2", training_declaration
+                DEFAULT_TRAINING_DECLARATION).
     Values found nowhere are written as "not specified", with a warning.
     date is today's date (ISO), the creation date of the file.
     """
     import datetime
 
     inherited = inherited or {}
-    defaults = {"emulator_version": DEFAULT_EMULATOR_VERSION,
+    defaults = {"emulator": DEFAULT_EMULATOR, "emulator_version": DEFAULT_EMULATOR_VERSION,
                 "training_declaration": DEFAULT_TRAINING_DECLARATION, **(defaults or {})}
     meta, missing = {}, []
     for key in METADATA_KEYS:
@@ -91,9 +108,14 @@ def _file_metadata(n_realisations: int, inherited: dict | None = None,
         meta[key] = str(val)
     if missing:
         warnings.warn(f"metadata not given, written as 'not specified': {missing}")
-    meta["date"] = datetime.date.today().isoformat()
-    meta["n_realisations"] = np.int32(n_realisations)
-    return meta
+    return {"author": meta["author"],
+            "date": datetime.date.today().isoformat(),
+            "emulator": meta["emulator"],
+            "emulator_version": meta["emulator_version"],
+            "reference_period": str(period),
+            "n_realisations": np.int32(n_realisations),
+            "training_declaration": meta["training_declaration"],
+            "ESM_input_version": meta["ESM_input_version"]}
 
 
 class FastMIPPhase3:
@@ -400,13 +422,15 @@ class FastMIPPhase3:
         author: str | None = None,
         training_declaration: str = DEFAULT_TRAINING_DECLARATION,
         esm_input_version: str | None = None,
+        emulator: str = DEFAULT_EMULATOR,
         emulator_version: str = DEFAULT_EMULATOR_VERSION,
     ) -> dict:
         """Stack the per-ESM files of save_esm_scenario_netcdf for one scenario along esm.
 
         Data are written as float32. Global attributes author, date (today),
-        n_realisations (realisations per ESM), emulator_version (default
-        "SCALES v2"), training_declaration (default DEFAULT_TRAINING_DECLARATION:
+        n_realisations (realisations per ESM), emulator (default "SCALES"),
+        emulator_version (default "v2"), reference_period (first-last year of the
+        time axis, or first-last month for monthly files), training_declaration (default DEFAULT_TRAINING_DECLARATION:
         the SCALES v2 training data, incl. whether overshoot/flat10/ZECMIP/CDR
         runs were seen) and ESM_input_version (default: the ESMs of this
         scenario, from `files`); author not given is written as "not specified"
@@ -499,10 +523,12 @@ class FastMIPPhase3:
             ds_out = ds_out.assign_coords(last_valid_month=("esm", last_valid))
             ds_out.attrs = {
                 **_file_metadata(da.sizes["realisation"],
+                                 reference_period(da["year" if annual else "time"]),
                                  defaults={"ESM_input_version": ", ".join(map(str, esms))},
                                  author=author,
                                  training_declaration=training_declaration,
                                  ESM_input_version=esm_input_version,
+                                 emulator=emulator,
                                  emulator_version=emulator_version),
                 "scenario": scenario_name,
                 "description": (f"SCALES {'annual' if annual else 'monthly'} emulator "
@@ -610,15 +636,17 @@ class FastMIPPhase3:
         author: str | None = None,
         training_declaration: str | None = None,
         esm_input_version: str | None = None,
+        emulator: str | None = None,
         emulator_version: str | None = None,
     ) -> dict:
         """Mean, standard deviation and quantiles over realisations of the
         concat_esm_region_files outputs (computed in float64, written as float32).
 
-        Metadata (author, training_declaration, esm_input_version,
+        Metadata (author, training_declaration, esm_input_version, emulator,
         emulator_version): None = taken from the input file's attributes, else
         the SCALES defaults (ESM_input_version: the file's esm coord). date
-        is today's date; n_realisations is the number of realisations per ESM
+        is today's date; reference_period is the first-last year (or month) of
+        the time axis; n_realisations is the number of realisations per ESM
         (across ESMs, see n_esm for how many ESMs are pooled in each year).
 
         files:      {var: path}, e.g. the return value of concat_esm_region_files.
@@ -703,12 +731,13 @@ class FastMIPPhase3:
                           f"({t[partial[0]]} - {t[partial[-1]]}), see n_esm", flush=True)
             if var == "pr" and "log" in str(v_attrs.get("long_name", "")).lower():
                 ds_out[f"{var}_mean"].attrs["note"] = "mean of the log ratio (geometric mean)"
-            meta = _file_metadata(M, inherited=g_attrs,
+            meta = _file_metadata(M, reference_period(ds_out[tdim]), inherited=g_attrs,
                                   defaults={"ESM_input_version":
                                             ", ".join(map(str, da["esm"].values))},
                                   author=author,
                                   training_declaration=training_declaration,
                                   ESM_input_version=esm_input_version,
+                                  emulator=emulator,
                                   emulator_version=emulator_version)
             ds_out.attrs = {**{k: a for k, a in g_attrs.items() if k != "source_files"},
                             **meta,
