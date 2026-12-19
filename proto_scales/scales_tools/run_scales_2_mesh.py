@@ -524,7 +524,8 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     tas          (realisation, year, lat, lon)  annual mean of (tas - baseline)
                  per grid cell, in K.
     pr           (realisation, year, lat, lon)  annual mean pr (absolute), in
-                 mm/day (mesh pr in kg m-2 s-1 x 86400).
+                 mm/day (mesh pr in kg m-2 s-1 x 86400). Negative monthly pr
+                 (emulator noise) is set to 0 before the annual mean, so pr >= 0.
     pr_clim      (lat, lon)  `pr_baseline_nc` in mm/day (units read from the
                  file, kg m-2 s-1 if missing), so pr - pr_clim is the
                  anomaly.
@@ -593,13 +594,29 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
 
     tas_out = np.empty((M, Y, H, W), dtype=dtype)
     pr_out = np.empty((M, Y, H, W), dtype=dtype)
+    n_neg, n_months = 0, 0
     for m0 in range(0, M, member_chunk):
         m1 = min(M, m0 + member_chunk)
         for j, idx in enumerate(groups):
             t_ann = mesh[idx, m0:m1, tas_channel].astype(np.float64).mean(axis=0)  # [m, H, W]
-            p_ann = mesh[idx, m0:m1, pr_channel].astype(np.float64).mean(axis=0)
+            p_mon = mesh[idx, m0:m1, pr_channel].astype(np.float64)
+            neg = p_mon < 0                      # emulator noise: pr is >= 0 physically
+            n_neg += int(neg.sum())
+            n_months += p_mon.size
+            p_ann = np.where(neg, 0.0, p_mon).mean(axis=0)
             tas_out[m0:m1, j] = t_ann - base_tas
             pr_out[m0:m1, j] = p_ann * SECONDS_PER_DAY
+    if n_neg:
+        print(f"[info] {n_neg} negative monthly pr values ({n_neg / n_months:.2e} of all) "
+              "set to 0 before the annual mean", flush=True)
+    n_bad = int((~np.isfinite(tas_out)).sum()), int((~np.isfinite(pr_out)).sum())
+    if any(n_bad):
+        print(f"[warn] non-finite values in the output: tas {n_bad[0]}, pr {n_bad[1]} "
+              "(NaN/inf in the mesh input)", flush=True)
+    n_neg_clim = int((base_pr_mm < 0).sum())
+    if n_neg_clim:
+        print(f"[warn] {n_neg_clim} negative cells in the pr baseline set to 0", flush=True)
+        base_pr_mm = np.maximum(base_pr_mm, 0).astype(dtype)
 
     coords = {"realisation": ("realisation", np.asarray(calibration_names)),
               "year": ("year", np.asarray(years, dtype=np.int64)),
@@ -622,7 +639,7 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
          "pr": (dims, pr_out, {
             "long_name": "Precipitation (annual mean)",
             "units": "mm/day",
-            "method": ("annual mean of monthly pr, kg m-2 s-1 x 86400; "
+            "method": ("annual mean of monthly max(pr, 0), kg m-2 s-1 x 86400; "
                        "complete years only")}),
          "pr_clim": (("lat", "lon"), base_pr_mm, {
             "long_name": "Precipitation climatology (baseline)",
