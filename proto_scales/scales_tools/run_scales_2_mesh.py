@@ -570,6 +570,10 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     base_pr, _, _ = _open_baseline(pr_baseline_nc, "pr", lat, lon, H, W)
     with xr.open_dataset(pr_baseline_nc) as ds:
         pr_base_attrs = dict(ds["pr"].attrs)
+        pr_base_period = ds.attrs.get("baseline_period")   # from prepare_gridcell_baseline
+    if pr_base_period is None:
+        print(f"[warn] {pr_baseline_nc} has no 'baseline_period' attribute: pr_clim "
+              "gets no reference_period", flush=True)
     factor = _pr_to_mm_day_factor(pr_base_attrs.get("units"))
     base_pr_mm = (base_pr * factor).astype(dtype)
 
@@ -624,6 +628,7 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
             "long_name": "Precipitation climatology (baseline)",
             "units": "mm/day",
             "method": f"pr of pr_baseline_file x {factor:g}",
+            **({"reference_period": str(pr_base_period)} if pr_base_period else {}),
             **{k: v for k, v in pr_base_attrs.items()
                if k not in ("units", "long_name", "_FillValue")}})},
         coords=coords, attrs=g)
@@ -710,6 +715,7 @@ def _combine_attrs_json(attrs_files, esms):
 def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
                             model_name="SCALES-MESH", aggregation="gridcell",
                             quantity="selected-realisations", eps=PR_LOG_EPS,
+                            pr_reference_period=None,
                             member_chunk=16, lon_180=False, zlib=False, attrs=None):
     """
     Stack the per-ESM outputs of `mesh_to_annual_mm_files` for one scenario
@@ -724,6 +730,10 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
     eps          epsilon added to pr and pr_clim in the log ratio, in mm/day
                  (default 0.1 mm/day): zero pr gives a finite value and
                  near-dry cells do not blow up the ratio.
+    pr_reference_period  period of the pr baseline climatology (written as the
+                 pr attribute reference_period). Default: the reference_period
+                 of pr_clim in the input files (the baseline_period of
+                 prepare_gridcell_baseline), else "1850-1900" with a warning.
     member_chunk realisations copied at a time (data is streamed, never stacked
                  in memory).
     lon_180      False (default): keep the input lon, 1.25..358.75 on the 2.5 deg
@@ -758,9 +768,11 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
     meta = _combine_attrs_json(attrs_files, esms)
 
     # --- check consistency, build the common year axis (lazy opens)
-    ref, years = None, set()
+    ref, years, clim_periods = None, set(), []
     for esm in esms:
         with xr.open_dataset(data_files[esm]) as ds:
+            clim_periods.append(ds["pr_clim"].attrs.get("reference_period")
+                                if "pr_clim" in ds else None)
             for v in ("tas", "pr", "pr_clim"):
                 if v not in ds:
                     raise KeyError(f"{data_files[esm]} has no variable '{v}' "
@@ -797,12 +809,24 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
         lon_order = np.argsort(lon_out, kind="stable")
         lon_out = lon_out[lon_order]
 
+    if pr_reference_period is None:
+        found = list(dict.fromkeys(str(p) for p in clim_periods if p is not None))
+        if len(found) > 1:
+            print(f"[warn] pr_clim reference periods differ between ESMs: {found}",
+                  flush=True)
+        if None in clim_periods:
+            print("[warn] pr_clim without reference_period in some input files"
+                  + ("" if found else ": assuming 1850-1900"), flush=True)
+        pr_reference_period = "; ".join(found) if found else "1850-1900"
+
     pr_attrs = {"long_name": "Precipitation log ratio to baseline (annual mean)",
-                "units": "1", "eps": float(eps), "eps_units": "mm/day",
+                "units": "1", "epsilon_mm_day": float(eps),
+                "reference_period": str(pr_reference_period),
                 "log_base": 10.0,
                 "method": ("log10((P_ann + eps) / (P_clim + eps)), "
                            "P_ann = annual mean pr, P_clim = per-cell baseline "
-                           f"climatology (mm/day), eps = {eps:g} mm/day")}
+                           f"climatology {pr_reference_period} (mm/day), "
+                           f"eps = epsilon_mm_day = {eps:g} mm/day")}
     var_attrs = {"tas": {k: v for k, v in ref["tas_attrs"].items() if k != "_FillValue"},
                  "pr": pr_attrs}
     g = {k: v for k, v in ref["attrs"].items()
