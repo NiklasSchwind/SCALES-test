@@ -495,6 +495,7 @@ MESH_TRAINING_DECLARATION = (
     "net-negative emissions YES (ssp534-over); flat10 NO; ZECMIP NO."
 )
 SECONDS_PER_DAY = 86400.0
+PR_LOG_EPS = 0.1      # mm/day, epsilon of the SCALES-MESH pr log10 ratio
 
 
 def _pr_to_mm_day_factor(units):
@@ -656,76 +657,169 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     return out_nc, attrs_json
 
 
-def concat_esm_annual_files(tas_files, pr_files, out_dir, scenario,
-                            model_name="SCALES-MESH", aggregation="gridcell",
-                            quantity="selected-realisations", member_chunk=16,
-                            lon_180=True, zlib=False, attrs=None):
+def _combine_attrs_json(attrs_files, esms):
+    """Merge the per-ESM metadata JSONs of `mesh_to_annual_mm_files`.
+
+    emulator, emulator_version, author, training_declaration, n_realisations:
+    must agree (if not: warning, distinct values joined with "; ").
+    reference_period: earliest start to latest end over the ESMs (= the longest
+    when all start in the same year). ESM_input_version: the ESMs' values,
+    comma-separated, in ESM order. date: today (creation of the combined file).
     """
-    Stack the per-ESM outputs of `mesh_to_annual_anomaly_files` for one scenario
-    along a new leading `esm` dimension.
+    import datetime
 
-    tas_files, pr_files  {esm: path} to the tas / pr files of each ESM (same keys).
-    out_dir              destination folder (created). Files are named
-                         {var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc
-    scenario             scenario name, used in the file names and attributes.
-    member_chunk         realisations copied at a time (memory: one ESM file of
-                         841 members is ~16 GB, so data is streamed, never stacked
-                         in memory).
-    lon_180              write lon as -180..180, ascending, with the data reordered
-                         to match (as the quantile files); False keeps the input lon.
-    zlib                 compress the output.
-    attrs                extra global attributes.
+    metas = {}
+    for esm in esms:
+        with open(attrs_files[esm]) as f:
+            metas[esm] = json.load(f)
+        got = metas[esm].get("ESM_input_version")
+        if got is not None and str(got) != str(esm):
+            print(f"[warn] {attrs_files[esm]}: ESM_input_version {got!r} != key {esm!r}",
+                  flush=True)
 
-    Output: variable `tas` / `pr` with dims (esm, realisation, year, lat, lon).
+    def agreed(key):
+        vals = list(dict.fromkeys(str(m.get(key, "not specified")) for m in metas.values()))
+        if len(vals) > 1:
+            print(f"[warn] '{key}' differs between ESMs: {vals}", flush=True)
+        return "; ".join(vals)
+
+    starts, ends = [], []
+    for esm, m in metas.items():
+        rp = str(m.get("reference_period", ""))
+        try:
+            a, b = (int(x) for x in rp.split("-"))
+        except ValueError:
+            print(f"[warn] {esm}: reference_period {rp!r} not 'YYYY-YYYY', ignored", flush=True)
+            continue
+        starts.append(a)
+        ends.append(b)
+    period = f"{min(starts)}-{max(ends)}" if starts else "not specified"
+
+    n_real = agreed("n_realisations")
+    return {"author": agreed("author"),
+            "date": datetime.date.today().isoformat(),
+            "emulator": agreed("emulator"),
+            "emulator_version": agreed("emulator_version"),
+            "reference_period": period,
+            "n_realisations": np.int32(n_real) if n_real.isdigit() else n_real,
+            "training_declaration": agreed("training_declaration"),
+            "ESM_input_version": ", ".join(str(metas[e].get("ESM_input_version", e))
+                                           for e in esms)}
+
+
+def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
+                            model_name="SCALES-MESH", aggregation="gridcell",
+                            quantity="selected-realisations", eps=PR_LOG_EPS,
+                            member_chunk=16, lon_180=True, zlib=False, attrs=None):
+    """
+    Stack the per-ESM outputs of `mesh_to_annual_mm_files` for one scenario
+    along a new leading `esm` dimension, one file per variable.
+
+    data_files   {esm: path} to the .nc file of each ESM (tas, pr, pr_clim).
+    attrs_files  {esm: path} to the matching attrs_{esm}_{scenario}.json (same keys).
+    out_dir      root folder. Files go to
+                 <out_dir>/<model_name>/<var>/<scenario>_ESM/
+                     <var>_<scenario>_<model_name>_<aggregation>_<quantity>.nc
+    scenario     scenario name, used in the paths and attributes.
+    eps          epsilon added to pr and pr_clim in the log ratio, in mm/day
+                 (default 0.1 mm/day): zero pr gives a finite value and
+                 near-dry cells do not blow up the ratio.
+    member_chunk realisations copied at a time (data is streamed, never stacked
+                 in memory).
+    lon_180      write lon as -180..180, ascending, with the data reordered to
+                 match (as the quantile files); False keeps the input lon.
+    zlib         compress the output.
+    attrs        extra global attributes.
+
+    Output variables, dims (esm, realisation, year, lat, lon):
+      tas  annual tas anomaly in K, as in the input.
+      pr   log ratio of the absolute annual pr to pr_clim (both mm/day) of
+           each ESM file, float32:
+               (np.log((pr + eps) / (pr_clim + eps)) / np.log(10)).astype("float32")
+           i.e. log10((pr + eps) / (pr_clim + eps)), epsilon eps = 0.1 mm/day
+           by default.
     The year axis is the union over ESMs; years an ESM does not cover are NaN.
     Realisations must be the same in every ESM, and so must the lat/lon grid.
+    Global attributes: the JSON metadata combined (`_combine_attrs_json`), then
+    scenario, model, aggregation, quantity, esms, source_files.
     Returns (out_tas_nc, out_pr_nc).
     """
     import netCDF4
 
-    if set(tas_files) != set(pr_files):
-        raise ValueError(f"ESMs differ: tas {sorted(tas_files)} vs pr {sorted(pr_files)}")
-    esms = list(tas_files)
+    if set(data_files) != set(attrs_files):
+        raise ValueError(f"ESMs differ: data {sorted(data_files)} vs attrs "
+                         f"{sorted(attrs_files)}")
+    esms = list(data_files)
     if not esms:
         raise ValueError("no ESM files given")
-    os.makedirs(out_dir, exist_ok=True)
+    if eps <= 0:
+        raise ValueError("eps must be > 0")
+    meta = _combine_attrs_json(attrs_files, esms)
+
+    # --- check consistency, build the common year axis (lazy opens)
+    ref, years = None, set()
+    for esm in esms:
+        with xr.open_dataset(data_files[esm]) as ds:
+            for v in ("tas", "pr", "pr_clim"):
+                if v not in ds:
+                    raise KeyError(f"{data_files[esm]} has no variable '{v}' "
+                                   "(expected output of mesh_to_annual_mm_files)")
+            for v in ("tas", "pr"):
+                if ds[v].dims != ("realisation", "year", "lat", "lon"):
+                    raise ValueError(f"{data_files[esm]}:{v} dims {ds[v].dims}, expected "
+                                     "(realisation, year, lat, lon)")
+            if set(ds["pr_clim"].dims) != {"lat", "lon"}:
+                raise ValueError(f"{data_files[esm]}:pr_clim dims {ds['pr_clim'].dims}")
+            if ds["pr"].attrs.get("units", "mm/day") != "mm/day":
+                raise ValueError(f"{data_files[esm]}: pr units {ds['pr'].attrs['units']!r}, "
+                                 "expected mm/day")
+            if ref is None:
+                ref = dict(real=ds["realisation"].values, lat=ds["lat"].values,
+                           lon=ds["lon"].values, dtype=ds["tas"].dtype,
+                           tas_attrs=dict(ds["tas"].attrs), attrs=dict(ds.attrs))
+            else:
+                if not np.array_equal(ds["realisation"].values, ref["real"]):
+                    raise ValueError(f"{esm}: realisations differ from {esms[0]}")
+                if not (np.allclose(ds["lat"].values, ref["lat"])
+                        and np.allclose(ds["lon"].values, ref["lon"])):
+                    raise ValueError(f"{esm}: lat/lon grid differs from {esms[0]}")
+            years.update(ds["year"].values.tolist())
+    years = np.array(sorted(years), dtype=np.int64)
+    year_pos = {y: i for i, y in enumerate(years.tolist())}
+    M, H, W = len(ref["real"]), len(ref["lat"]), len(ref["lon"])
+    if not (isinstance(meta["n_realisations"], np.integer) and meta["n_realisations"] == M):
+        print(f"[warn] n_realisations in the JSONs ({meta['n_realisations']}) != {M} "
+              "realisations in the files", flush=True)
+    lon_out, lon_order = ref["lon"], np.arange(W)
+    if lon_180:
+        lon_out = ((ref["lon"] + 180.0) % 360.0) - 180.0
+        lon_order = np.argsort(lon_out, kind="stable")
+        lon_out = lon_out[lon_order]
+
+    pr_attrs = {"long_name": "Precipitation log ratio to baseline (annual mean)",
+                "units": "1", "eps": float(eps), "eps_units": "mm/day",
+                "log_base": 10.0,
+                "method": ("log10((P_ann + eps) / (P_clim + eps)), "
+                           "P_ann = annual mean pr, P_clim = per-cell baseline "
+                           f"climatology (mm/day), eps = {eps:g} mm/day")}
+    var_attrs = {"tas": {k: v for k, v in ref["tas_attrs"].items() if k != "_FillValue"},
+                 "pr": pr_attrs}
+    g = {k: v for k, v in ref["attrs"].items()
+         if k not in ("esm", "scenario", "tas_baseline_file", "pr_baseline_file")}
+    g.update(attrs or {})
+    g = {**meta, **{k: v for k, v in g.items() if k not in meta}}
+    g.update(scenario=scenario, model=model_name, aggregation=aggregation,
+             quantity=quantity, esms=", ".join(map(str, esms)),
+             source_files="; ".join(os.path.abspath(data_files[e]) for e in esms),
+             attrs_files="; ".join(os.path.abspath(attrs_files[e]) for e in esms))
 
     out_paths = {}
-    for var, files in (("tas", tas_files), ("pr", pr_files)):
+    for var in ("tas", "pr"):
+        folder = os.path.join(out_dir, model_name, var, f"{scenario}_ESM")
+        os.makedirs(folder, exist_ok=True)
         out_nc = os.path.join(
-            out_dir, f"{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc")
+            folder, f"{var}_{scenario}_{model_name}_{aggregation}_{quantity}.nc")
 
-        # --- check consistency, build the common year axis (lazy opens)
-        ref, years = None, set()
-        for esm in esms:
-            with xr.open_dataset(files[esm]) as ds:
-                if var not in ds:
-                    raise KeyError(f"{files[esm]} has no variable '{var}'")
-                da = ds[var]
-                if da.dims != ("realisation", "year", "lat", "lon"):
-                    raise ValueError(f"{files[esm]}:{var} dims {da.dims}, expected "
-                                     "(realisation, year, lat, lon)")
-                if ref is None:
-                    ref = dict(real=ds["realisation"].values, lat=ds["lat"].values,
-                               lon=ds["lon"].values, dtype=da.dtype,
-                               var_attrs=dict(da.attrs), attrs=dict(ds.attrs))
-                else:
-                    if not np.array_equal(ds["realisation"].values, ref["real"]):
-                        raise ValueError(f"{esm}: realisations differ from {esms[0]}")
-                    if not (np.allclose(ds["lat"].values, ref["lat"])
-                            and np.allclose(ds["lon"].values, ref["lon"])):
-                        raise ValueError(f"{esm}: lat/lon grid differs from {esms[0]}")
-                years.update(ds["year"].values.tolist())
-        years = np.array(sorted(years), dtype=np.int64)
-        year_pos = {y: i for i, y in enumerate(years.tolist())}
-        M, H, W = len(ref["real"]), len(ref["lat"]), len(ref["lon"])
-        lon_out, lon_order = ref["lon"], np.arange(W)
-        if lon_180:
-            lon_out = ((ref["lon"] + 180.0) % 360.0) - 180.0
-            lon_order = np.argsort(lon_out, kind="stable")
-            lon_out = lon_out[lon_order]
-
-        # --- create the output file
         with netCDF4.Dataset(out_nc, "w", format="NETCDF4") as nc:
             nc.createDimension("esm", len(esms))
             nc.createDimension("realisation", M)
@@ -742,32 +836,33 @@ def concat_esm_annual_files(tas_files, pr_files, out_dir, scenario,
             nc.createVariable("lat", "f8", ("lat",))[:] = ref["lat"]
             nc.createVariable("lon", "f8", ("lon",))[:] = lon_out
 
-            out = nc.createVariable(var, ref["dtype"], ("esm", "realisation", "year", "lat", "lon"),
+            out = nc.createVariable(var, "f4" if var == "pr" else ref["dtype"], ("esm", "realisation", "year", "lat", "lon"),
                                     zlib=zlib, complevel=1 if zlib else None,
                                     fill_value=np.nan,
                                     # one year x member_chunk realisations per chunk:
                                     # whole-chunk writes here, cheap per-year reads
                                     # across realisations for the quantiles
                                     chunksizes=(1, min(member_chunk, M), 1, H, W))
-            out.setncatts({k: v for k, v in ref["var_attrs"].items() if k != "_FillValue"})
-            g = {k: v for k, v in ref["attrs"].items()
-                 if k not in ("esm", "scenario", "baseline_file")}
-            g.update(attrs or {})
-            g.update(scenario=scenario, model=model_name, aggregation=aggregation,
-                     quantity=quantity, esms=", ".join(map(str, esms)),
-                     source_files="; ".join(os.path.abspath(files[e]) for e in esms))
+            out.setncatts(var_attrs[var])
             nc.setncatts({k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
                           for k, v in g.items()})
 
             # --- stream each ESM in
             for i, esm in enumerate(esms):
-                with xr.open_dataset(files[esm]) as ds:
+                with xr.open_dataset(data_files[esm]) as ds:
                     da = ds[var]
+                    if var == "pr":
+                        clim = ds["pr_clim"].transpose("lat", "lon").values.astype(np.float64)
+                        clim = clim[:, lon_order]
                     pos = np.array([year_pos[y] for y in ds["year"].values.tolist()])
                     contiguous = np.array_equal(pos, np.arange(pos[0], pos[0] + len(pos)))
                     for m0 in range(0, M, member_chunk):
                         m1 = min(M, m0 + member_chunk)
                         block = da.isel(realisation=slice(m0, m1)).values[..., lon_order]
+                        if var == "pr":
+                            pr = block.astype(np.float64)
+                            block = (np.log((pr + eps) / (clim + eps))
+                                     / np.log(10)).astype("float32")
                         if contiguous:
                             out[i, m0:m1, pos[0]:pos[0] + len(pos)] = block
                         else:
@@ -849,8 +944,10 @@ def _gridcell_stats(in_nc, var, out_nc, scenario, quantiles, by_esm, mem_gb,
                                    chunksizes=(1,) * (len(m_dims) - 3) + (1, H, W), **kw)
             vattrs = {k: a for k, a in da.attrs.items() if k != "_FillValue"}
             if var == "pr":
+                b = float(da.attrs.get("log_base", np.e))
+                inv = "10**x" if b == 10 else ("exp()" if np.isclose(b, np.e) else f"{b:g}**x")
                 vattrs["note"] = ("statistics of the log ratio: quantiles map to quantiles "
-                                  "of the ratio via exp(); mean = log of the geometric-mean "
+                                  f"of the ratio via {inv}; mean = log of the geometric-mean "
                                   "ratio")
             for v, what in ((vq, "quantiles"), (vm, "mean")):
                 v.setncatts(vattrs)
