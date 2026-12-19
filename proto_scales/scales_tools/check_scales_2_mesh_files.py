@@ -7,6 +7,8 @@ Checks for the final SCALES-MESH gridcell files of `run_scales_2_mesh`:
                                  late period, per ESM and across ESMs
     plot_global_mean_vs_gsat     area-weighted global mean tas per ESM against
                                  the GSAT trajectories that forced SCALES
+    plot_gridcell                time series (mean, median, quantile bands) at
+                                 one grid cell, per ESM
 
     from proto_scales.scales_tools.check_scales_2_mesh_files import *
     df = check_gridcell_stats_files(by_esm_tas_nc, across_tas_nc)
@@ -14,6 +16,9 @@ Checks for the final SCALES-MESH gridcell files of `run_scales_2_mesh`:
     gsat, times, members = fm.get_gsat(scenario, climate_model, calibration)
     plot_global_mean_vs_gsat(by_esm_tas_nc, gsat, times["year"].values, out_png="gmt.png")
 """
+
+import os
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -454,3 +459,151 @@ def plot_global_mean_vs_gsat(by_esm_nc, gsat, gsat_years, gsat_members=None, rea
         fig.savefig(out_png, dpi=150, bbox_inches="tight")
         print(f"Saved -> {out_png}", flush=True)
     return fig, df
+
+
+# ── single grid cell time series ─────────────────────────────────────────────
+
+def _nearest_cell(ds, lat, lon):
+    """Nearest grid cell, with lon matched in the file's convention (-180..180 or 0..360)."""
+    lons = ds["lon"].values
+    lon = float(lon)
+    lon = ((lon + 180.0) % 360.0) - 180.0 if lons.min() < 0 else lon % 360.0
+    i = int(np.abs(ds["lat"].values - float(lat)).argmin())
+    dlon = np.abs(((lons - lon) + 180.0) % 360.0 - 180.0)
+    j = int(dlon.argmin())
+    return i, j
+
+
+def plot_gridcell(nc, lat, lon, bands=((0.01, 0.99), (0.05, 0.95), (0.17, 0.83)),
+                  pooled=True, n_realisations=0, years=None, out_png=None, seed=0):
+    """
+    Time series at the grid cell nearest to (lat, lon): mean, median and
+    quantile bands over the realisations, one panel per ESM.
+
+    nc               any SCALES-MESH gridcell file:
+                     - selected-realisations (esm, realisation, year, lat, lon)
+                       or a single-ESM file (realisation, year, lat, lon) from
+                       `mesh_to_annual_mm_files` / `_anomaly_files`:
+                       statistics computed here over the realisations;
+                     - quantiles-by-ESM / quantiles-across-ESM files: the
+                       stored quantiles and {var}_mean are plotted (bands must
+                       be quantile levels in the file).
+    lat, lon         degrees; lon in either -180..180 or 0..360.
+    bands            (low, high) quantile pairs, drawn from wide/light to
+                     narrow/dark.
+    pooled           selected-realisations files with several ESMs: extra
+                     panel with all ESMs' realisations pooled.
+    n_realisations   also draw this many random single realisations (thin).
+    years            (first, last) to restrict the x axis.
+    For a multi-variable file (tas, pr from `mesh_to_annual_mm_files`) one row
+    of panels per variable is drawn. Returns the figure.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+
+    ds = xr.open_dataset(nc)
+    i, j = _nearest_cell(ds, lat, lon)
+    cell = ds.isel(lat=i, lon=j)
+    if years is not None:
+        cell = cell.sel(year=slice(*years))
+    clat, clon = float(ds["lat"][i]), float(ds["lon"][j])
+
+    variables = [v for v in ("tas", "pr") if v in cell and "year" in cell[v].dims]
+    if not variables:
+        raise ValueError(f"no tas/pr variable with a year dim in {nc}")
+
+    # panels: list of (title, dict(var -> stats DataArray with 'stat' coords))
+    def stats_from_members(da):
+        x = da.values  # [realisation, year] (NaN where an ESM has no data)
+        with warnings.catch_warnings():           # all-NaN years of shorter ESMs
+            warnings.simplefilter("ignore", RuntimeWarning)
+            qs = sorted({q for b in bands for q in b} | {0.5})
+            qv = np.nanquantile(x, qs, axis=0)
+            return {"q": dict(zip(qs, qv)), "mean": np.nanmean(x, axis=0),
+                    "members": x}
+
+    def stats_from_file(da, mean):
+        qs = da["quantile"].values
+        out = {"q": {}, "mean": mean.values, "members": None}
+        for q in sorted({q for b in bands for q in b} | {0.5}):
+            k = np.where(np.isclose(qs, q))[0]
+            if len(k):
+                out["q"][q] = da.isel(quantile=int(k[0])).values
+            else:
+                print(f"[warn] quantile {q} not in {nc}", flush=True)
+        return out
+
+    panels = {}
+    for var in variables:
+        da = cell[var]
+        if "quantile" in da.dims:
+            mean = (cell[f"{var}_mean"] if f"{var}_mean" in cell
+                    else xr.full_like(da.isel(quantile=0, drop=True), np.nan))
+            if "esm" in da.dims:
+                for e in da["esm"].values:
+                    panels.setdefault(str(e), {})[var] = stats_from_file(
+                        da.sel(esm=e), mean.sel(esm=e))
+            else:
+                panels.setdefault("across ESMs", {})[var] = stats_from_file(da, mean)
+        else:
+            if "esm" in da.dims:
+                for e in da["esm"].values:
+                    panels.setdefault(str(e), {})[var] = stats_from_members(
+                        da.sel(esm=e).transpose("realisation", "year"))
+                if pooled and da.sizes["esm"] > 1:
+                    allm = da.transpose("esm", "realisation", "year").values.reshape(
+                        -1, da.sizes["year"])
+                    panels.setdefault("all ESMs pooled", {})[var] = stats_from_members(
+                        xr.DataArray(allm, dims=("realisation", "year")))
+            else:
+                name = str(ds.attrs.get("esm", "realisations"))
+                panels.setdefault(name, {})[var] = stats_from_members(
+                    da.transpose("realisation", "year"))
+
+    yrs = cell["year"].values
+    names = list(panels)
+    n_col = min(3, len(names))
+    n_row_per_var = int(np.ceil(len(names) / n_col))
+    fig, axes = plt.subplots(n_row_per_var * len(variables), n_col,
+                             figsize=(5.2 * n_col, 3.4 * n_row_per_var * len(variables)),
+                             squeeze=False, sharex=True)
+    rng = np.random.default_rng(seed)
+    alphas = np.linspace(0.15, 0.4, len(bands))
+    for vi, var in enumerate(variables):
+        units = ds[var].attrs.get("units", "")
+        for k, name in enumerate(names):
+            ax = axes[vi * n_row_per_var + k // n_col, k % n_col]
+            st = panels[name].get(var)
+            if st is None:
+                ax.set_visible(False)
+                continue
+            for (lo, hi), a in zip(bands, alphas):
+                if lo in st["q"] and hi in st["q"]:
+                    ax.fill_between(yrs, st["q"][lo], st["q"][hi], color="C0", alpha=a,
+                                    lw=0, label=f"{lo:g}-{hi:g}")
+            if st["members"] is not None and n_realisations:
+                pick = rng.choice(len(st["members"]),
+                                  min(n_realisations, len(st["members"])), replace=False)
+                for m in pick:
+                    ax.plot(yrs, st["members"][m], color="grey", lw=0.5, alpha=0.6)
+            if 0.5 in st["q"]:
+                ax.plot(yrs, st["q"][0.5], color="C0", lw=1.6, label="median")
+            ax.plot(yrs, st["mean"], color="C3", lw=1.2, ls="--", label="mean")
+            if not (var == "pr" and units == "mm/day"):   # anomaly / log ratio: 0 = baseline
+                ax.axhline(0, color="k", lw=0.5)
+            ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+            ax.set_title(f"{var}  {name}", fontsize=10)
+            ax.set_ylabel(units)
+            ax.grid(alpha=0.3)
+        for k in range(len(names), n_row_per_var * n_col):
+            axes[vi * n_row_per_var + k // n_col, k % n_col].set_visible(False)
+    axes[0, 0].legend(fontsize=7, loc="upper left")
+    scen = ds.attrs.get("scenario", "")
+    fig.suptitle(f"{os.path.basename(nc)}\n{scen}  cell lat {clat:.2f}, lon {clon:.2f} "
+                 f"(requested {lat}, {lon})", fontsize=10)
+    fig.tight_layout()
+    if out_png:
+        fig.savefig(out_png, dpi=130)
+        print(f"Saved -> {out_png}", flush=True)
+    ds.close()
+    return fig
