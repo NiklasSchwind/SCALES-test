@@ -710,7 +710,7 @@ def _combine_attrs_json(attrs_files, esms):
 def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
                             model_name="SCALES-MESH", aggregation="gridcell",
                             quantity="selected-realisations", eps=PR_LOG_EPS,
-                            member_chunk=16, lon_180=True, zlib=False, attrs=None):
+                            member_chunk=16, lon_180=False, zlib=False, attrs=None):
     """
     Stack the per-ESM outputs of `mesh_to_annual_mm_files` for one scenario
     along a new leading `esm` dimension, one file per variable.
@@ -726,8 +726,9 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
                  near-dry cells do not blow up the ratio.
     member_chunk realisations copied at a time (data is streamed, never stacked
                  in memory).
-    lon_180      write lon as -180..180, ascending, with the data reordered to
-                 match (as the quantile files); False keeps the input lon.
+    lon_180      False (default): keep the input lon, 1.25..358.75 on the 2.5 deg
+                 grid. True: write lon as -180..180, ascending, with the data
+                 reordered to match.
     zlib         compress the output.
     attrs        extra global attributes.
 
