@@ -748,7 +748,9 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
            each ESM file, float32:
                (np.log((pr + eps) / (pr_clim + eps)) / np.log(10)).astype("float32")
            i.e. log10((pr + eps) / (pr_clim + eps)), epsilon eps = 0.1 mm/day
-           by default.
+           by default. Negative pr / pr_clim (emulator noise) are clipped to 0
+           first, so the ratio is finite wherever the input is; counts of
+           clipped and non-finite values are printed per ESM.
     The year axis is the union over ESMs; years an ESM does not cover are NaN.
     Realisations must be the same in every ESM, and so must the lat/lon grid.
     Global attributes: the JSON metadata combined (`_combine_attrs_json`), then
@@ -823,7 +825,7 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
                 "units": "1", "epsilon_mm_day": float(eps),
                 "reference_period": str(pr_reference_period),
                 "log_base": 10.0,
-                "method": ("log10((P_ann + eps) / (P_clim + eps)), "
+                "method": ("log10((max(P_ann, 0) + eps) / (max(P_clim, 0) + eps)), "
                            "P_ann = annual mean pr, P_clim = per-cell baseline "
                            f"climatology {pr_reference_period} (mm/day), "
                            f"eps = epsilon_mm_day = {eps:g} mm/day")}
@@ -876,26 +878,48 @@ def concat_esm_annual_files(data_files, attrs_files, out_dir, scenario,
             for i, esm in enumerate(esms):
                 with xr.open_dataset(data_files[esm]) as ds:
                     da = ds[var]
+                    n_neg = n_bad_in = n_bad_out = 0
                     if var == "pr":
                         clim = ds["pr_clim"].transpose("lat", "lon").values.astype(np.float64)
                         clim = clim[:, lon_order]
+                        n_clim_bad = int((~np.isfinite(clim)).sum())
+                        n_clim_neg = int((clim < 0).sum())
+                        if n_clim_bad or n_clim_neg:
+                            print(f"[warn] {esm}: pr_clim has {n_clim_bad} non-finite and "
+                                  f"{n_clim_neg} negative cells (negative set to 0)",
+                                  flush=True)
+                        clim = np.maximum(clim, 0.0)
                     pos = np.array([year_pos[y] for y in ds["year"].values.tolist()])
                     contiguous = np.array_equal(pos, np.arange(pos[0], pos[0] + len(pos)))
                     for m0 in range(0, M, member_chunk):
                         m1 = min(M, m0 + member_chunk)
                         block = da.isel(realisation=slice(m0, m1)).values[..., lon_order]
+                        n_bad_in += int((~np.isfinite(block)).sum())
                         if var == "pr":
                             pr = block.astype(np.float64)
-                            block = (np.log((pr + eps) / (clim + eps))
-                                     / np.log(10)).astype("float32")
+                            # annual pr < 0 (noise of the emulator) would give
+                            # log of <= 0: pr is clipped at 0 first
+                            n_neg += int((pr < 0).sum())
+                            pr = np.maximum(pr, 0.0)
+                            with np.errstate(invalid="ignore", divide="ignore"):
+                                block = (np.log((pr + eps) / (clim + eps))
+                                         / np.log(10)).astype("float32")
+                        n_bad_out += int((~np.isfinite(block)).sum())
                         if contiguous:
                             out[i, m0:m1, pos[0]:pos[0] + len(pos)] = block
                         else:
                             for k, p in enumerate(pos):
                                 out[i, m0:m1, p] = block[:, k]
                     missing = len(years) - len(pos)
+                n_tot = int(np.prod(da.shape))
                 print(f"  {var} {esm}: {da.shape}"
-                      + (f", {missing} years NaN" if missing else ""), flush=True)
+                      + (f", {missing} years outside the ESM's range left NaN" if missing else "")
+                      + (f", {n_neg} negative annual pr values ({n_neg / n_tot:.2e}) "
+                         "clipped to 0" if n_neg else ""), flush=True)
+                if n_bad_in or n_bad_out:
+                    print(f"[warn] {var} {esm}: {n_bad_in} non-finite values in the input, "
+                          f"{n_bad_out} non-finite in the output (within the ESM's years)",
+                          flush=True)
         print(f"Saved -> {out_nc}", flush=True)
         out_paths[var] = out_nc
     return out_paths["tas"], out_paths["pr"]

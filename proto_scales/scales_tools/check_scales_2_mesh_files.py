@@ -9,6 +9,7 @@ Checks for the final SCALES-MESH gridcell files of `run_scales_2_mesh`:
                                  the GSAT trajectories that forced SCALES
     plot_gridcell                time series (mean, median, quantile bands) at
                                  one grid cell, per ESM
+    find_nonfinite               where a file holds NaN / inf, per ESM and year
 
     from proto_scales.scales_tools.check_scales_2_mesh_files import *
     df = check_gridcell_stats_files(by_esm_tas_nc, across_tas_nc)
@@ -607,3 +608,50 @@ def plot_gridcell(nc, lat, lon, bands=((0.01, 0.99), (0.05, 0.95), (0.17, 0.83))
         print(f"Saved -> {out_png}", flush=True)
     ds.close()
     return fig
+
+
+# ── non-finite values ────────────────────────────────────────────────────────
+
+def find_nonfinite(nc, var=None, verbose=True):
+    """
+    Where a gridcell file holds NaN / inf: counts per ESM and year (streamed,
+    one year at a time).
+
+    nc    selected-realisations, per-ESM or quantile file.
+    var   variable (default: tas or pr, whichever is in the file).
+    Returns a DataFrame with columns esm, year, n_nan, n_posinf, n_neginf,
+    n_total, all_nan (True = the whole year is missing, e.g. an ESM that ends
+    earlier than the others); only rows with non-finite values.
+    """
+    with xr.open_dataset(nc) as ds:
+        if var is None:
+            var = next(v for v in ("pr", "tas") if v in ds)
+        da = ds[var]
+        esms = [str(e) for e in da["esm"].values] if "esm" in da.dims else [None]
+        rows = []
+        for e in esms:
+            de = da.sel(esm=e) if e is not None else da
+            for y in de["year"].values:
+                x = de.sel(year=y).values
+                n_nan, n_pi, n_ni = (int(np.isnan(x).sum()), int(np.isposinf(x).sum()),
+                                     int(np.isneginf(x).sum()))
+                if n_nan or n_pi or n_ni:
+                    rows.append(dict(esm=e, year=int(y), n_nan=n_nan, n_posinf=n_pi,
+                                     n_neginf=n_ni, n_total=x.size,
+                                     all_nan=bool(n_nan == x.size)))
+    df = pd.DataFrame(rows, columns=["esm", "year", "n_nan", "n_posinf", "n_neginf",
+                                     "n_total", "all_nan"])
+    if verbose:
+        if df.empty:
+            print(f"{os.path.basename(nc)}:{var}: all values finite")
+        for e, g in df.groupby("esm", dropna=False):
+            full, part = g[g.all_nan], g[~g.all_nan]
+            msg = f"{os.path.basename(nc)}:{var} {e}:"
+            if len(full):
+                msg += f" {len(full)} whole years NaN ({full.year.min()}-{full.year.max()})"
+            if len(part):
+                msg += (f" {len(part)} years with scattered NaN/inf "
+                        f"({part.year.min()}-{part.year.max()}; nan {part.n_nan.sum()}, "
+                        f"+inf {part.n_posinf.sum()}, -inf {part.n_neginf.sum()})")
+            print(msg)
+    return df
