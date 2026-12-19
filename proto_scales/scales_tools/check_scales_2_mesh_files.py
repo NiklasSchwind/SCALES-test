@@ -10,6 +10,7 @@ Checks for the final SCALES-MESH gridcell files of `run_scales_2_mesh`:
     plot_gridcell                time series (mean, median, quantile bands) at
                                  one grid cell, per ESM
     find_nonfinite               where a file holds NaN / inf, per ESM and year
+    diagnose_negative_pr         how many / how negative / where monthly mesh pr < 0
 
     from proto_scales.scales_tools.check_scales_2_mesh_files import *
     df = check_gridcell_stats_files(by_esm_tas_nc, across_tas_nc)
@@ -655,3 +656,72 @@ def find_nonfinite(nc, var=None, verbose=True):
                         f"+inf {part.n_posinf.sum()}, -inf {part.n_neginf.sum()})")
             print(msg)
     return df
+
+
+# ── negative pr in the monthly mesh ──────────────────────────────────────────
+
+def diagnose_negative_pr(mesh, pr_channel=1, tas_channel=0, lat=None, lon=None,
+                         member_chunk=16, top=10, verbose=True):
+    """
+    How many monthly pr values of a mesh [T, M, C, H, W] are negative, how
+    negative, and where (in mm/day; the mesh is in kg m-2 s-1).
+
+    Also prints the range of both channels, to catch a channel mix-up or pr
+    that is not absolute (anomaly / normalised).
+    lat, lon  grid of the mesh (default the 2.5 deg grid of run_scales_2_mesh).
+    Returns a dict with the summary and a DataFrame of the `top` cells with the
+    most negative months.
+    """
+    T, M, C, H, W = mesh.shape
+    if lat is None or lon is None:
+        lat = np.arange(-88.75, 90.0, 2.5)
+        lon = np.arange(1.25, 360.0, 2.5)
+    n_tot = T * M * H * W
+    n_neg = n_nan = 0
+    cnt_cell = np.zeros((H, W), np.int64)
+    cnt_month = np.zeros(T, np.int64)
+    mean_cell = np.zeros((H, W))
+    edges = np.array([-np.inf, -1.0, -0.1, -0.01, -1e-3, -1e-6, 0.0])  # mm/day
+    hist = np.zeros(len(edges) - 1, np.int64)
+    pmin, pmax, tmin, tmax = np.inf, -np.inf, np.inf, -np.inf
+    for m0 in range(0, M, member_chunk):
+        m1 = min(M, m0 + member_chunk)
+        p = np.asarray(mesh[:, m0:m1, pr_channel], dtype=np.float64) * 86400.0  # [T, m, H, W]
+        t = np.asarray(mesh[:, m0:m1, tas_channel], dtype=np.float64)
+        n_nan += int(np.isnan(p).sum())
+        neg = p < 0
+        n_neg += int(neg.sum())
+        cnt_cell += neg.sum(axis=(0, 1))
+        cnt_month += neg.sum(axis=(1, 2, 3))
+        mean_cell += np.nansum(p, axis=(0, 1))
+        hist += np.histogram(p[neg], bins=edges)[0]
+        pmin, pmax = min(pmin, np.nanmin(p)), max(pmax, np.nanmax(p))
+        tmin, tmax = min(tmin, np.nanmin(t)), max(tmax, np.nanmax(t))
+    mean_cell /= T * M
+
+    labels = ["< -1", "-1 .. -0.1", "-0.1 .. -0.01", "-0.01 .. -1e-3", "-1e-3 .. -1e-6",
+              "-1e-6 .. 0"]
+    order = np.argsort(cnt_cell, axis=None)[::-1][:top]
+    ii, jj = np.unravel_index(order, cnt_cell.shape)
+    cells = pd.DataFrame({"lat": lat[ii], "lon": lon[jj], "n_neg": cnt_cell[ii, jj],
+                          "frac_of_cell": cnt_cell[ii, jj] / (T * M),
+                          "mean_pr_mm_day": mean_cell[ii, jj]})
+    cal = np.arange(T) % 12      # assumes the series starts in January
+    by_cal_month = np.array([cnt_month[cal == k].sum() for k in range(12)])
+    out = dict(n_total=n_tot, n_negative=n_neg, frac_negative=n_neg / n_tot, n_nan=n_nan,
+               pr_range_mm_day=(pmin, pmax), tas_range=(tmin, tmax),
+               cells_ever_negative=int((cnt_cell > 0).sum()), n_cells=H * W,
+               hist=dict(zip(labels, hist.tolist())),
+               neg_by_calendar_month=by_cal_month, top_cells=cells)
+    if verbose:
+        print(f"mesh {mesh.shape}: {n_neg} of {n_tot} monthly pr values negative "
+              f"({n_neg / n_tot:.3%}), {n_nan} NaN")
+        print(f"pr range {pmin:.4g} .. {pmax:.4g} mm/day   tas range {tmin:.4g} .. {tmax:.4g}"
+              "  (expect pr ~0..50 mm/day, tas ~200..320 K if absolute)")
+        print(f"grid cells with any negative month: {out['cells_ever_negative']} of {H * W}")
+        print("negative values by size (mm/day):")
+        for k, v in out["hist"].items():
+            print(f"  {k:>16}: {v:>12} ({v / max(n_neg, 1):.1%})")
+        print("negatives per calendar month (Jan..Dec):", by_cal_month.tolist())
+        print(f"cells with the most negative months:\n{cells.to_string(index=False)}")
+    return out
