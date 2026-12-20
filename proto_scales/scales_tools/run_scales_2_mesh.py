@@ -23,6 +23,7 @@ mask fraction x cos(lat), as in the `latweight` regional means.
 
 import json
 import os
+import warnings
 
 import numpy as np
 import xarray as xr
@@ -510,6 +511,32 @@ def _pr_to_mm_day_factor(units):
     return SECONDS_PER_DAY
 
 
+MESH_PR_LIMITS = (-1.0, 60.0)      # mm/day, plausible range of monthly pr
+MESH_TAS_LIMITS = (180.0, 340.0)   # K, plausible range of monthly tas
+
+
+def _replace_outliers(x, limits, counts):
+    """x [12, m, H, W] monthly values of m realisations. Values outside limits
+    (low, high) are replaced by the mean of the same month and cell over the
+    other realisations; where all are outliers they become NaN (the annual
+    nanmean then uses the remaining months). counts [replaced, unfilled, -]
+    is updated in place. Returns x (a copy if anything changed)."""
+    if limits is None:
+        return x
+    bad = (x < limits[0]) | (x > limits[1])
+    n = int(bad.sum())
+    if not n:
+        return x
+    x = np.where(bad, np.nan, x)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)       # all-NaN slices
+        fill = np.nanmean(x, axis=1, keepdims=True)           # [12, 1, H, W]
+    x = np.where(bad, fill, x)
+    counts[0] += n
+    counts[1] += int(np.isnan(x[bad]).sum())
+    return x
+
+
 def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
                             calibration_names, out_nc, esm=None, scenario=None,
                             attrs_json=None, esm_input_version=None,
@@ -517,6 +544,7 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
                             emulator_version=MESH_EMULATOR_VERSION,
                             training_declaration=MESH_TRAINING_DECLARATION,
                             tas_channel=0, pr_channel=1, lat=None, lon=None,
+                            pr_limits=MESH_PR_LIMITS, tas_limits=MESH_TAS_LIMITS,
                             member_chunk=16, dtype=np.float32, zlib=False, attrs=None):
     """
     Monthly gridded output -> one annual netCDF file with
@@ -528,6 +556,16 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
                  raw monthly pr is clipped at 0, so pr >= 0. (Monthly pr of the
                  emulator can be negative in dry cells; clipping single months
                  would bias the annual mean of dry cells upward.)
+    Outliers: monthly values outside `pr_limits` (mm/day, default -1..60) or
+    `tas_limits` (K, default 180..340) are rare extreme samples of the
+    emulator's noise (about 1 in 400 000 values, spread over all realisations
+    and years, mostly in monsoon / ITCZ cells). They are replaced, before the
+    annual mean, by the mean of the same month and cell over the other
+    realisations of the member chunk (keeps the seasonal cycle: dropping the
+    month instead would bias the annual mean of absolute tas / pr). If every
+    realisation of the chunk is an outlier there, the annual mean is taken
+    over the remaining months. Counts are printed. pr_limits / tas_limits =
+    None switches the check off for that variable.
     pr_clim      (lat, lon)  `pr_baseline_nc` in mm/day (units read from the
                  file, kg m-2 s-1 if missing), so pr - pr_clim is the
                  anomaly.
@@ -597,20 +635,35 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     tas_out = np.empty((M, Y, H, W), dtype=dtype)
     pr_out = np.empty((M, Y, H, W), dtype=dtype)
     n_neg, n_months = 0, 0      # annual values clipped at 0
+    pr_lim_si = (None if pr_limits is None
+                 else (pr_limits[0] / SECONDS_PER_DAY, pr_limits[1] / SECONDS_PER_DAY))
+    outl = {"tas": [0, 0, 0], "pr": [0, 0, 0]}   # replaced, of which unfilled, rows
     for m0 in range(0, M, member_chunk):
         m1 = min(M, m0 + member_chunk)
         for j, idx in enumerate(groups):
-            t_ann = mesh[idx, m0:m1, tas_channel].astype(np.float64).mean(axis=0)  # [m, H, W]
-            # annual mean of the raw monthly pr, then clipped at 0: the emulator's
+            t_mon = mesh[idx, m0:m1, tas_channel].astype(np.float64)      # [12, m, H, W]
+            p_mon = mesh[idx, m0:m1, pr_channel].astype(np.float64)
+            t_mon = _replace_outliers(t_mon, tas_limits, outl["tas"])
+            p_mon = _replace_outliers(p_mon, pr_lim_si, outl["pr"])
+            t_ann = np.nanmean(t_mon, axis=0)                              # [m, H, W]
+            # annual mean of the monthly pr, then clipped at 0: the emulator's
             # monthly noise is not bounded at 0, and clipping months would bias
             # dry cells wet (the negative half of the noise would be removed)
-            p_ann = mesh[idx, m0:m1, pr_channel].astype(np.float64).mean(axis=0)
+            p_ann = np.nanmean(p_mon, axis=0)
             neg = p_ann < 0
             n_neg += int(neg.sum())
             n_months += p_ann.size
             p_ann = np.where(neg, 0.0, p_ann)
             tas_out[m0:m1, j] = t_ann - base_tas
             pr_out[m0:m1, j] = p_ann * SECONDS_PER_DAY
+    for v, lim, u in (("tas", tas_limits, "K"), ("pr", pr_limits, "mm/day")):
+        n_rep, n_unf, _ = outl[v]
+        if n_rep:
+            print(f"[info] {v}: {n_rep} monthly values outside {lim} {u} "
+                  f"({n_rep / (T * M * H * W):.2e} of all) replaced by the mean over the "
+                  "other realisations" + (f"; {n_unf} could not be filled (annual mean "
+                                          "of the remaining months)" if n_unf else ""),
+                  flush=True)
     if n_neg:
         print(f"[info] {n_neg} negative annual mean pr values ({n_neg / n_months:.2e} of "
               "all) set to 0", flush=True)
@@ -640,12 +693,20 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
         {"tas": (dims, tas_out, {
             "long_name": "Near-surface air temperature anomaly (annual mean)",
             "units": "K",
-            "method": "annual mean of (tas - per-cell baseline); complete years only"}),
+            "method": ("annual mean of (tas - per-cell baseline); complete years only; "
+                       f"monthly tas outside {tas_limits} K replaced by the mean over "
+                       "the other realisations"),
+            "outlier_limits": ("none" if tas_limits is None
+                               else f"{tas_limits[0]:g} {tas_limits[1]:g} K")}),
          "pr": (dims, pr_out, {
             "long_name": "Precipitation (annual mean)",
             "units": "mm/day",
             "method": ("max(annual mean of monthly pr, 0), kg m-2 s-1 x 86400; "
-                       "complete years only")}),
+                       "complete years only; monthly pr outside "
+                       f"{pr_limits} mm/day replaced by the mean over the other "
+                       "realisations"),
+            "outlier_limits": ("none" if pr_limits is None
+                               else f"{pr_limits[0]:g} {pr_limits[1]:g} mm/day")}),
          "pr_clim": (("lat", "lon"), base_pr_mm, {
             "long_name": "Precipitation climatology (baseline)",
             "units": "mm/day",
