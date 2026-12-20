@@ -524,8 +524,10 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
     tas          (realisation, year, lat, lon)  annual mean of (tas - baseline)
                  per grid cell, in K.
     pr           (realisation, year, lat, lon)  annual mean pr (absolute), in
-                 mm/day (mesh pr in kg m-2 s-1 x 86400). Negative monthly pr
-                 (emulator noise) is set to 0 before the annual mean, so pr >= 0.
+                 mm/day (mesh pr in kg m-2 s-1 x 86400). The annual mean of the
+                 raw monthly pr is clipped at 0, so pr >= 0. (Monthly pr of the
+                 emulator can be negative in dry cells; clipping single months
+                 would bias the annual mean of dry cells upward.)
     pr_clim      (lat, lon)  `pr_baseline_nc` in mm/day (units read from the
                  file, kg m-2 s-1 if missing), so pr - pr_clim is the
                  anomaly.
@@ -594,21 +596,24 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
 
     tas_out = np.empty((M, Y, H, W), dtype=dtype)
     pr_out = np.empty((M, Y, H, W), dtype=dtype)
-    n_neg, n_months = 0, 0
+    n_neg, n_months = 0, 0      # annual values clipped at 0
     for m0 in range(0, M, member_chunk):
         m1 = min(M, m0 + member_chunk)
         for j, idx in enumerate(groups):
             t_ann = mesh[idx, m0:m1, tas_channel].astype(np.float64).mean(axis=0)  # [m, H, W]
-            p_mon = mesh[idx, m0:m1, pr_channel].astype(np.float64)
-            neg = p_mon < 0                      # emulator noise: pr is >= 0 physically
+            # annual mean of the raw monthly pr, then clipped at 0: the emulator's
+            # monthly noise is not bounded at 0, and clipping months would bias
+            # dry cells wet (the negative half of the noise would be removed)
+            p_ann = mesh[idx, m0:m1, pr_channel].astype(np.float64).mean(axis=0)
+            neg = p_ann < 0
             n_neg += int(neg.sum())
-            n_months += p_mon.size
-            p_ann = np.where(neg, 0.0, p_mon).mean(axis=0)
+            n_months += p_ann.size
+            p_ann = np.where(neg, 0.0, p_ann)
             tas_out[m0:m1, j] = t_ann - base_tas
             pr_out[m0:m1, j] = p_ann * SECONDS_PER_DAY
     if n_neg:
-        print(f"[info] {n_neg} negative monthly pr values ({n_neg / n_months:.2e} of all) "
-              "set to 0 before the annual mean", flush=True)
+        print(f"[info] {n_neg} negative annual mean pr values ({n_neg / n_months:.2e} of "
+              "all) set to 0", flush=True)
     n_bad = int((~np.isfinite(tas_out)).sum()), int((~np.isfinite(pr_out)).sum())
     if any(n_bad):
         print(f"[warn] non-finite values in the output: tas {n_bad[0]}, pr {n_bad[1]} "
@@ -639,7 +644,7 @@ def mesh_to_annual_mm_files(mesh, tas_baseline_nc, pr_baseline_nc, times,
          "pr": (dims, pr_out, {
             "long_name": "Precipitation (annual mean)",
             "units": "mm/day",
-            "method": ("annual mean of monthly max(pr, 0), kg m-2 s-1 x 86400; "
+            "method": ("max(annual mean of monthly pr, 0), kg m-2 s-1 x 86400; "
                        "complete years only")}),
          "pr_clim": (("lat", "lon"), base_pr_mm, {
             "long_name": "Precipitation climatology (baseline)",

@@ -661,21 +661,34 @@ def find_nonfinite(nc, var=None, verbose=True):
 # ── negative pr in the monthly mesh ──────────────────────────────────────────
 
 def diagnose_negative_pr(mesh, pr_channel=1, tas_channel=0, lat=None, lon=None,
-                         member_chunk=16, top=10, verbose=True):
+                         member_names=None, start_year=None, pr_limits=(-1.0, 60.0),
+                         tas_limits=(180.0, 340.0), member_chunk=16, top=10, verbose=True):
     """
     How many monthly pr values of a mesh [T, M, C, H, W] are negative, how
-    negative, and where (in mm/day; the mesh is in kg m-2 s-1).
+    negative, and where (in mm/day; the mesh is in kg m-2 s-1), and which
+    realisations hold implausible values (blow-ups).
 
     Also prints the range of both channels, to catch a channel mix-up or pr
     that is not absolute (anomaly / normalised).
-    lat, lon  grid of the mesh (default the 2.5 deg grid of run_scales_2_mesh).
-    Returns a dict with the summary and a DataFrame of the `top` cells with the
-    most negative months.
+    lat, lon      grid of the mesh (default the 2.5 deg grid of run_scales_2_mesh).
+    member_names  M realisation names (default 0..M-1).
+    start_year    year of the first month (assumed January), to report years;
+                  default: years counted from 0.
+    pr_limits     (low, high) mm/day; monthly pr outside is an outlier.
+    tas_limits    (low, high) K; monthly tas outside is an outlier.
+    Returns a dict with the summary, a DataFrame `top_cells` of the cells with
+    the most negative months, `members` (outliers per realisation: counts,
+    min/max of pr and tas, first and last outlier year, sorted by count) and
+    `outlier_years` (outlier count per year).
     """
     T, M, C, H, W = mesh.shape
     if lat is None or lon is None:
         lat = np.arange(-88.75, 90.0, 2.5)
         lon = np.arange(1.25, 360.0, 2.5)
+    names = np.asarray(member_names if member_names is not None else np.arange(M))
+    if len(names) != M:
+        raise ValueError(f"{len(names)} member names for M = {M}")
+    year_of = (start_year or 0) + np.arange(T) // 12
     n_tot = T * M * H * W
     n_neg = n_nan = 0
     cnt_cell = np.zeros((H, W), np.int64)
@@ -683,7 +696,13 @@ def diagnose_negative_pr(mesh, pr_channel=1, tas_channel=0, lat=None, lon=None,
     mean_cell = np.zeros((H, W))
     edges = np.array([-np.inf, -1.0, -0.1, -0.01, -1e-3, -1e-6, 0.0])  # mm/day
     hist = np.zeros(len(edges) - 1, np.int64)
-    pmin, pmax, tmin, tmax = np.inf, -np.inf, np.inf, -np.inf
+    # per member
+    mem = {k: np.zeros(M, np.int64) for k in ("n_pr_low", "n_pr_high", "n_tas_low",
+                                              "n_tas_high", "n_bad_months")}
+    mem.update({k: np.full(M, np.nan) for k in ("pr_min", "pr_max", "tas_min", "tas_max")})
+    first_bad, last_bad = np.full(M, -1), np.full(M, -1)
+    bad_time = np.zeros(T, np.int64)
+    bad_cell = np.zeros((H, W), np.int64)
     for m0 in range(0, M, member_chunk):
         m1 = min(M, m0 + member_chunk)
         p = np.asarray(mesh[:, m0:m1, pr_channel], dtype=np.float64) * 86400.0  # [T, m, H, W]
@@ -695,9 +714,29 @@ def diagnose_negative_pr(mesh, pr_channel=1, tas_channel=0, lat=None, lon=None,
         cnt_month += neg.sum(axis=(1, 2, 3))
         mean_cell += np.nansum(p, axis=(0, 1))
         hist += np.histogram(p[neg], bins=edges)[0]
-        pmin, pmax = min(pmin, np.nanmin(p)), max(pmax, np.nanmax(p))
-        tmin, tmax = min(tmin, np.nanmin(t)), max(tmax, np.nanmax(t))
+        # outliers per member
+        lo_p, hi_p = p < pr_limits[0], p > pr_limits[1]
+        lo_t, hi_t = t < tas_limits[0], t > tas_limits[1]
+        mem["n_pr_low"][m0:m1] = lo_p.sum(axis=(0, 2, 3))
+        mem["n_pr_high"][m0:m1] = hi_p.sum(axis=(0, 2, 3))
+        mem["n_tas_low"][m0:m1] = lo_t.sum(axis=(0, 2, 3))
+        mem["n_tas_high"][m0:m1] = hi_t.sum(axis=(0, 2, 3))
+        mem["pr_min"][m0:m1] = np.nanmin(p, axis=(0, 2, 3))
+        mem["pr_max"][m0:m1] = np.nanmax(p, axis=(0, 2, 3))
+        mem["tas_min"][m0:m1] = np.nanmin(t, axis=(0, 2, 3))
+        mem["tas_max"][m0:m1] = np.nanmax(t, axis=(0, 2, 3))
+        bad = lo_p | hi_p | lo_t | hi_t
+        bad_tm = bad.any(axis=(2, 3))                     # [T, m]
+        mem["n_bad_months"][m0:m1] = bad_tm.sum(axis=0)
+        for k in range(m1 - m0):
+            idx = np.flatnonzero(bad_tm[:, k])
+            if len(idx):
+                first_bad[m0 + k], last_bad[m0 + k] = idx[0], idx[-1]
+        bad_time += bad.sum(axis=(1, 2, 3))
+        bad_cell += bad.sum(axis=(0, 1))
     mean_cell /= T * M
+    pmin, pmax = np.nanmin(mem["pr_min"]), np.nanmax(mem["pr_max"])
+    tmin, tmax = np.nanmin(mem["tas_min"]), np.nanmax(mem["tas_max"])
 
     labels = ["< -1", "-1 .. -0.1", "-0.1 .. -0.01", "-0.01 .. -1e-3", "-1e-3 .. -1e-6",
               "-1e-6 .. 0"]
@@ -708,11 +747,26 @@ def diagnose_negative_pr(mesh, pr_channel=1, tas_channel=0, lat=None, lon=None,
                           "mean_pr_mm_day": mean_cell[ii, jj]})
     cal = np.arange(T) % 12      # assumes the series starts in January
     by_cal_month = np.array([cnt_month[cal == k].sum() for k in range(12)])
+
+    members = pd.DataFrame({"member": names, **mem})
+    members["n_outliers"] = (members.n_pr_low + members.n_pr_high
+                             + members.n_tas_low + members.n_tas_high)
+    members["first_outlier_year"] = np.where(first_bad >= 0, year_of[first_bad], -1)
+    members["last_outlier_year"] = np.where(last_bad >= 0, year_of[last_bad], -1)
+    members = members.sort_values("n_outliers", ascending=False).reset_index(drop=True)
+    yrs = np.unique(year_of)
+    outlier_years = pd.Series([bad_time[year_of == y].sum() for y in yrs], index=yrs,
+                              name="n_outliers")
+    bi, bj = np.unravel_index(np.argsort(bad_cell, axis=None)[::-1][:top], bad_cell.shape)
+    bad_cells = pd.DataFrame({"lat": lat[bi], "lon": lon[bj], "n_outliers": bad_cell[bi, bj]})
+    bad_cells = bad_cells[bad_cells.n_outliers > 0]
+
     out = dict(n_total=n_tot, n_negative=n_neg, frac_negative=n_neg / n_tot, n_nan=n_nan,
                pr_range_mm_day=(pmin, pmax), tas_range=(tmin, tmax),
                cells_ever_negative=int((cnt_cell > 0).sum()), n_cells=H * W,
                hist=dict(zip(labels, hist.tolist())),
-               neg_by_calendar_month=by_cal_month, top_cells=cells)
+               neg_by_calendar_month=by_cal_month, top_cells=cells,
+               members=members, outlier_years=outlier_years, outlier_cells=bad_cells)
     if verbose:
         print(f"mesh {mesh.shape}: {n_neg} of {n_tot} monthly pr values negative "
               f"({n_neg / n_tot:.3%}), {n_nan} NaN")
@@ -724,4 +778,22 @@ def diagnose_negative_pr(mesh, pr_channel=1, tas_channel=0, lat=None, lon=None,
             print(f"  {k:>16}: {v:>12} ({v / max(n_neg, 1):.1%})")
         print("negatives per calendar month (Jan..Dec):", by_cal_month.tolist())
         print(f"cells with the most negative months:\n{cells.to_string(index=False)}")
+
+        n_out = int(members.n_outliers.sum())
+        print(f"\noutliers (pr outside {pr_limits} mm/day or tas outside {tas_limits} K): "
+              f"{n_out} values")
+        if n_out:
+            hit = members[members.n_outliers > 0]
+            share = hit.n_outliers.iloc[0] / n_out
+            print(f"  in {len(hit)} of {M} realisations; the worst one "
+                  f"({hit.member.iloc[0]}) holds {share:.1%} of them")
+            cols = ["member", "n_outliers", "n_bad_months", "first_outlier_year",
+                    "last_outlier_year", "pr_min", "pr_max", "tas_min", "tas_max"]
+            print(hit[cols].head(top).to_string(index=False, float_format="%.4g"))
+            yrs_hit = outlier_years[outlier_years > 0]
+            print(f"  years with outliers: {len(yrs_hit)} of {len(yrs)} "
+                  f"({yrs_hit.index.min()}-{yrs_hit.index.max()}); most in "
+                  + ", ".join(f"{y} ({n})" for y, n in
+                              yrs_hit.sort_values(ascending=False).head(5).items()))
+            print(f"  cells with the most outliers:\n{bad_cells.to_string(index=False)}")
     return out
